@@ -10,7 +10,10 @@ import { isIsolatedEtestPilotOrigin } from '../_shared/etest-pilot-origin.js'
 import crypto from 'node:crypto'
 import { loadAdministrator } from '../_shared/administrator.js'
 import { createIdleAccounts } from '../_shared/idle-accounts.js'
-import { getStore, wasHandoffRateLimited } from '../_shared/session-handoff-context.js'
+import { getStore, wasHandoffRateLimited, withPostgresStore } from '../_shared/session-handoff-context.js'
+import { createEdgeOnePgClient, isPostgresBackendActive } from '../_shared/storage/edgeone-pg-client.js'
+import { createPostgresKvStore } from '../_shared/storage/edgeone-pg-kv.js'
+import { createSqlSyncService } from '../_shared/sql-sync.js'
 import { withHandoffGateway } from '../_shared/session-handoff-gateway.js'
 import { bufferedHandoffAuthBody } from '../_shared/session-handoff-auth-body.js'
 import { checkAuthRateLimit } from '../_shared/auth-rate-limit.js'
@@ -346,43 +349,54 @@ function receiveRoutedJson(request, path, env) {
     '/sync/events/v2/verify-set': 8 * 1024,
     '/sync/events/v2/checkout': 8 * 1024,
     '/sync/v2/binary/migrate': 4 * 1024,
+    '/sync/sql/stage': 480 * 1024,
+    '/sync/sql/commit': 480 * 1024,
   }[path]
   return limit ? readJson(request, limit, true) : null
 }
 
 export async function onRequest(context) {
   const { request } = context
+  const env = runtimeEnvironment(context.env)
+  const pgClient =
+    context.pgClient ||
+    (isPostgresBackendActive(env)
+      ? createEdgeOnePgClient({ url: env.MY_PG_URL, secretKey: env.MY_PG_SECRET_KEY })
+      : null)
+  const pgStore = pgClient ? createPostgresKvStore(pgClient) : null
+  const sqlSync = pgClient ? createSqlSyncService(pgClient) : null
   const path = new URL(request.url).pathname.replace(/^\/api(?=\/|$)/, '')
-  // Public aggregate-only analytics never enters authentication, learning,
-  // handoff or idle-maintenance scopes. Its response is always best-effort 204.
-  if (path === '/visits') {
-    return recordVisitor(request, () => getStore({ name: runtimeEnvironment(context.env).BLOB_STORE_NAME || 'qwerty-data', consistency: 'strong' }))
-  }
-  // Maker may release the original body across asynchronous Blob lookups.
-  // Receive Circle writes immediately, exactly once, before handoff classification.
-  // Authentication/rate checks still precede every Circle business operation.
-  const circleBody = (path === '/circle/v2' || path.startsWith('/circle/v2/')) &&
-    ['POST', 'DELETE'].includes(request.method) ? readJson(request, 8192) : null
-  const feedbackBody = (path === '/feedback' || path.startsWith('/feedback/')) &&
-    request.method === 'POST' ? readJson(request, 16384) : null
-  // Buffer once before asynchronous guards; all authorization remains before
-  // business writes. Circle and exact startup verification routes reuse SDK transport.
-  const receivedBody = circleBody ?? feedbackBody ?? receiveRoutedJson(request, path, runtimeEnvironment(context.env))
-  // Begin native receive before ANY asynchronous handoff/account/idle lookup.
-  // This only captures bytes: auth, quotas, digests and revision checks still
-  // run before staging/commit. Never clone, read twice or replay a failed body.
-  const nativeV4Body = request.method === 'POST' &&
-    ['/sync/v2/parts', '/sync/v2/binary/direct'].includes(path) &&
-    request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/octet-stream'
-    ? readBinaryPart(request, 512 * 1024, path.endsWith('/direct')
-      ? 'v4_direct_body_read_failed' : 'v4_upload_body_read_failed') : null
-  if (nativeV4Body) void nativeV4Body.catch(() => {})
-  if (receivedBody) void receivedBody.catch(() => {})
-  return withCircleBlobClients(request, () => profileCircleRequest(context, () => withHandoffGateway(context, next => onUncoordinatedRequest(next, receivedBody, nativeV4Body))))
-
+  return withPostgresStore(pgStore, () => {
+    // Public aggregate-only analytics never enters authentication, learning,
+    // handoff or idle-maintenance scopes. Its response is always best-effort 204.
+    if (path === '/visits') {
+      return recordVisitor(request, () => getStore({ name: env.BLOB_STORE_NAME || 'qwerty-data', consistency: 'strong' }))
+    }
+    // Maker may release the original body across asynchronous Blob lookups.
+    // Receive Circle writes immediately, exactly once, before handoff classification.
+    // Authentication/rate checks still precede every Circle business operation.
+    const circleBody = (path === '/circle/v2' || path.startsWith('/circle/v2/')) &&
+      ['POST', 'DELETE'].includes(request.method) ? readJson(request, 8192) : null
+    const feedbackBody = (path === '/feedback' || path.startsWith('/feedback/')) &&
+      request.method === 'POST' ? readJson(request, 16384) : null
+    // Buffer once before asynchronous guards; all authorization remains before
+    // business writes. Circle and exact startup verification routes reuse SDK transport.
+    const receivedBody = circleBody ?? feedbackBody ?? receiveRoutedJson(request, path, env)
+    // Begin native receive before ANY asynchronous handoff/account/idle lookup.
+    // This only captures bytes: auth, quotas, digests and revision checks still
+    // run before staging/commit. Never clone, read twice or replay a failed body.
+    const nativeV4Body = request.method === 'POST' &&
+      ['/sync/v2/parts', '/sync/v2/binary/direct'].includes(path) &&
+      request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/octet-stream'
+      ? readBinaryPart(request, 512 * 1024, path.endsWith('/direct')
+        ? 'v4_direct_body_read_failed' : 'v4_upload_body_read_failed') : null
+    if (nativeV4Body) void nativeV4Body.catch(() => {})
+    if (receivedBody) void receivedBody.catch(() => {})
+    return withCircleBlobClients(request, () => profileCircleRequest(context, () => withHandoffGateway(context, next => onUncoordinatedRequest(next, receivedBody, nativeV4Body, sqlSync))))
+  })
 }
 
-async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body = null) {
+async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body = null, sqlSync = null) {
   const { request } = context
   const env = runtimeEnvironment(context.env)
   const diagnostics = createRequestDiagnostics(context)
@@ -449,7 +463,9 @@ async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body
             // Distinguishes a new backend runtime from a new static build.
             'etest-single-session-relay-v1',
             'single-session-event-no-env-v1',
+            ...(sqlSync ? ['sql-sync-v1'] : []),
           ],
+          ...(sqlSync ? { storageBackend: 'postgres' } : {}),
           // Host is already apparent from the request URL; this probe
           // never exposes credentials, account IDs, store names, or env.
           pilotRequestHost: new URL(request.url).hostname,
@@ -614,6 +630,9 @@ async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body
             receipt = await receipts.begin(bearer(request), body.operationId, identity)
           }
           accountDeletionStage = 'content-delete'
+          if (sqlSync) {
+            await sqlSync.eraseAccount(identity.userId)
+          }
         },
       })
       if (receipts) {
@@ -640,6 +659,44 @@ async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body
       )
     }
 
+
+    // Record-level PostgreSQL incremental sync routes (active only when MY_PG is bound on etest).
+    if (path.startsWith('/sync/sql/')) {
+      if (!sqlSync) {
+        throw new AppError(404, 'sql_sync_unavailable', 'PostgreSQL incremental sync is not enabled on this deployment')
+      }
+      if (request.method === 'GET' && path === '/sync/sql/meta') {
+        const session = await service.me(bearer(request))
+        return json({ ok: true, ...(await sqlSync.meta(session.user.userId)) }, 200, cors)
+      }
+      if (request.method === 'POST' && path === '/sync/sql/stage') {
+        const { account } = await requireS2WriteAccount(service, request, env)
+        const body = await readBody(480 * 1024)
+        return json({ ok: true, ...(await sqlSync.stage(account.user.userId, body)) }, 200, cors)
+      }
+      if (request.method === 'POST' && path === '/sync/sql/commit') {
+        const { account } = await requireS2WriteAccount(service, request, env)
+        const body = await readBody(480 * 1024)
+        return json({ ok: true, ...(await sqlSync.commit(account.user.userId, body)) }, 200, cors)
+      }
+      if (request.method === 'GET' && path === '/sync/sql/pull') {
+        const session = await service.me(bearer(request))
+        const intParam = (name, fallback) => {
+          const raw = url.searchParams.get(name)
+          if (raw === null || raw === '') return fallback
+          if (!/^\d+$/.test(raw)) throw new AppError(400, 'invalid_sql_sync_query', `Invalid ${name}`)
+          return Number(raw)
+        }
+        const data = await sqlSync.pull(session.user.userId, {
+          sinceSeq: intParam('sinceSeq', 0),
+          chunkOffset: intParam('chunkOffset', 0),
+          reviewOffset: intParam('reviewOffset', 0),
+          chunkLimit: intParam('chunkLimit', 30),
+          reviewLimit: intParam('reviewLimit', 400),
+        })
+        return json({ ok: true, ...data }, 200, cors)
+      }
+    }
 
     // M3.2: chained per-device history. Does not authorize V4 restore/sync.
     if (request.method === 'POST' && path === '/sync/events/v2') {

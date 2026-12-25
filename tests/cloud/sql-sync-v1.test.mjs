@@ -1,0 +1,589 @@
+/* eslint-env node */
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { build } from 'esbuild'
+import { createEdgeOnePgClient, isPostgresBackendActive } from '../../cloud-functions/_shared/storage/edgeone-pg-client.js'
+import { onRequest } from '../../cloud-functions/api/[[default]].js'
+
+// Faithful in-memory PostgREST + RPC simulator matching docs/sql/edgeone-pg-v1.sql
+function createMockPgClient() {
+  const kv = new Map()
+  const accounts = new Map()
+  const chunks = new Map() // key: owner|table|chunkId
+  const reviews = new Map() // key: owner|dict|word
+  const stageChunks = new Map()
+  const stageReviews = new Map()
+  const receipts = new Map() // key: owner|requestId
+
+  function matchLike(value, pattern) {
+    const regexStr = '^' + pattern
+      .replaceAll('\\*', '\u0001')
+      .replaceAll('\\_', '\u0002')
+      .replaceAll('\\%', '\u0003')
+      .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+      .replaceAll('*', '.*')
+      .replaceAll('%', '.*')
+      .replaceAll('\u0001', '\\*')
+      .replaceAll('\u0002', '_')
+      .replaceAll('\u0003', '%') + '$'
+    return new RegExp(regexStr).test(value)
+  }
+
+  function filterRows(list, params) {
+    return list.filter(row => {
+      for (const [col, expr] of Object.entries(params)) {
+        if (['select', 'order', 'limit', 'offset'].includes(col)) continue
+        const s = String(expr)
+        if (s.startsWith('eq.')) {
+          if (String(row[col] ?? '') !== s.slice(3)) return false
+        } else if (s.startsWith('gt.')) {
+          if (!(Number(row[col]) > Number(s.slice(3)))) return false
+        } else if (s.startsWith('like.')) {
+          if (!matchLike(String(row[col] ?? ''), s.slice(5))) return false
+        }
+      }
+      return true
+    })
+  }
+
+  function sortAndSlice(list, params) {
+    const out = [...list]
+    if (params.order) {
+      const specs = String(params.order).split(',').map(p => {
+        const [col, dir] = p.split('.')
+        return { col, desc: dir === 'desc' }
+      })
+      out.sort((a, b) => {
+        for (const { col, desc } of specs) {
+          const av = a[col], bv = b[col]
+          if (av === bv) continue
+          const cmp = typeof av === 'number' && typeof bv === 'number'
+            ? av - bv
+            : String(av ?? '').localeCompare(String(bv ?? ''))
+          if (cmp !== 0) return desc ? -cmp : cmp
+        }
+        return 0
+      })
+    }
+    const offset = Number(params.offset || 0)
+    const limit = params.limit !== undefined ? Number(params.limit) : out.length
+    return out.slice(offset, offset + limit).map(r => structuredClone(r))
+  }
+
+  function tableValues(table) {
+    if (table === 'qwerty_kv') return [...kv.values()]
+    if (table === 'qwerty_sync_accounts') return [...accounts.values()]
+    if (table === 'qwerty_sync_chunks') return [...chunks.values()]
+    if (table === 'qwerty_review_word_states') return [...reviews.values()]
+    if (table === 'qwerty_sync_stage_chunks') return [...stageChunks.values()]
+    if (table === 'qwerty_sync_stage_reviews') return [...stageReviews.values()]
+    throw new Error('Unknown mock table: ' + table)
+  }
+
+  const client = {
+    stats: { kvOps: 0, sqlStageCalls: 0, sqlCommitCalls: 0, sqlPullCalls: 0 },
+    tables: { kv, accounts, chunks, reviews, stageChunks, stageReviews, receipts },
+    async select(table, params = {}) {
+      if (table === 'qwerty_kv') client.stats.kvOps++
+      if (table === 'qwerty_sync_chunks') client.stats.sqlPullCalls++
+      return sortAndSlice(filterRows(tableValues(table), params), params)
+    },
+    async upsert(table, rows) {
+      if (table === 'qwerty_kv') {
+        client.stats.kvOps++
+        for (const r of rows) kv.set(r.key, structuredClone(r))
+      } else if (table === 'qwerty_sync_stage_chunks') {
+        client.stats.sqlStageCalls++
+        for (const r of rows) stageChunks.set(`${r.owner_id}|${r.request_id}|${r.table_name}|${r.chunk_id}`, structuredClone(r))
+      } else if (table === 'qwerty_sync_stage_reviews') {
+        client.stats.sqlStageCalls++
+        for (const r of rows) stageReviews.set(`${r.owner_id}|${r.request_id}|${r.dict}|${r.word}`, structuredClone(r))
+      } else {
+        throw new Error('Unsupported mock upsert table: ' + table)
+      }
+      return []
+    },
+    async del(table, filters = {}) {
+      if (table === 'qwerty_kv') {
+        client.stats.kvOps++
+        const eqKey = String(filters.key || '')
+        if (eqKey.startsWith('eq.')) kv.delete(eqKey.slice(3))
+        return []
+      }
+      throw new Error('Unsupported mock delete table: ' + table)
+    },
+    async rpc(fnName, p) {
+      if (fnName === 'qwerty_sql_commit') {
+        client.stats.sqlCommitCalls++
+        const owner = p.p_owner_id
+        if (!accounts.has(owner)) {
+          accounts.set(owner, {
+            owner_id: owner, revision: 0, next_seq: 0, logical_fingerprint: '',
+            navigation: { currentDict: 'cet4', currentChapter: 0 },
+            settings: { version: 1, values: {} }, learn_runtime: { dailySessions: {} },
+            database_meta: {}, word_record_count: 0, updated_at: new Date().toISOString(),
+          })
+        }
+        const head = accounts.get(owner)
+        const rKey = `${owner}|${p.p_request_id}`
+        if (receipts.has(rKey)) {
+          const prev = receipts.get(rKey)
+          if (prev.body_sha256 === p.p_body_sha256) {
+            return { ok: true, status: 'replayed', revision: prev.revision, seq: prev.seq }
+          }
+          return { ok: false, error: 'request_id_conflict', currentRevision: head.revision, currentSeq: head.next_seq }
+        }
+        if (head.revision !== p.p_base_revision) {
+          return { ok: false, error: 'stale_revision', currentRevision: head.revision, currentSeq: head.next_seq }
+        }
+        const newRev = head.revision + 1
+        const newSeq = head.next_seq + 1
+        if (p.p_replace_all) {
+          for (const k of [...chunks.keys()]) if (k.startsWith(owner + '|')) chunks.delete(k)
+          for (const k of [...reviews.keys()]) if (k.startsWith(owner + '|')) reviews.delete(k)
+        }
+        let stagedChunkCount = 0
+        for (const [k, row] of [...stageChunks.entries()]) {
+          if (row.owner_id === owner && row.request_id === p.p_request_id) {
+            chunks.set(`${owner}|${row.table_name}|${row.chunk_id}`, {
+              owner_id: owner, table_name: row.table_name, chunk_id: row.chunk_id,
+              seq: newSeq, record_count: row.record_count, payload_gz: row.payload_gz, payload_sha256: row.payload_sha256,
+            })
+            stageChunks.delete(k)
+            stagedChunkCount++
+          }
+        }
+        let stagedReviewCount = 0
+        for (const [k, row] of [...stageReviews.entries()]) {
+          if (row.owner_id === owner && row.request_id === p.p_request_id) {
+            reviews.set(`${owner}|${row.dict}|${row.word}`, {
+              owner_id: owner, dict: row.dict, word: row.word, seq: newSeq,
+              next_review_at: row.next_review_at, last_reviewed_at: row.last_reviewed_at,
+              review_count: row.review_count, payload: structuredClone(row.payload),
+            })
+            stageReviews.delete(k)
+            stagedReviewCount++
+          }
+        }
+        for (const c of p.p_inline_chunks || []) {
+          chunks.set(`${owner}|${c.table_name}|${c.chunk_id}`, {
+            owner_id: owner, table_name: c.table_name, chunk_id: c.chunk_id,
+            seq: newSeq, record_count: c.record_count, payload_gz: c.payload_gz, payload_sha256: c.payload_sha256,
+          })
+        }
+        for (const r of p.p_review_states || []) {
+          reviews.set(`${owner}|${r.dict}|${r.word}`, {
+            owner_id: owner, dict: r.dict, word: r.word, seq: newSeq,
+            next_review_at: r.next_review_at, last_reviewed_at: r.last_reviewed_at,
+            review_count: r.review_count, payload: structuredClone(r.payload),
+          })
+        }
+        accounts.set(owner, {
+          owner_id: owner, revision: newRev, next_seq: newSeq,
+          logical_fingerprint: p.p_logical_fingerprint,
+          navigation: structuredClone(p.p_navigation),
+          settings: structuredClone(p.p_settings),
+          learn_runtime: structuredClone(p.p_learn_runtime),
+          database_meta: structuredClone(p.p_database_meta),
+          word_record_count: p.p_word_record_count,
+          updated_at: new Date().toISOString(),
+        })
+        receipts.set(rKey, { owner_id: owner, request_id: p.p_request_id, body_sha256: p.p_body_sha256, revision: newRev, seq: newSeq })
+        return { ok: true, status: 'committed', revision: newRev, seq: newSeq, stagedChunks: stagedChunkCount, stagedReviews: stagedReviewCount }
+      }
+      if (fnName === 'qwerty_sql_delete_account') {
+        const owner = p.p_owner_id
+        for (const m of [stageChunks, stageReviews, receipts, chunks, reviews]) {
+          for (const k of [...m.keys()]) if (k.startsWith(owner + '|')) m.delete(k)
+        }
+        accounts.delete(owner)
+        return { ok: true }
+      }
+      throw new Error('Unknown mock RPC: ' + fnName)
+    },
+  }
+  return client
+}
+
+async function bundleTs(entry) {
+  const out = await build({
+    entryPoints: [entry],
+    bundle: true,
+    platform: 'node',
+    target: 'node20',
+    format: 'esm',
+    write: false,
+    define: { REACT_APP_DEPLOY_ENV: '"production"' },
+  })
+  return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
+}
+
+function makeSnapshot(accountId, wordRows, reviewRows, chapter = 0) {
+  const tableDefs = [
+    { name: 'wordRecords', schema: '++id,word,timeStamp,dict,chapter,wrongCount,[dict+chapter]', rowCount: wordRows.length },
+    { name: 'chapterRecords', schema: '++id,timeStamp,dict,chapter,time,[dict+chapter]', rowCount: 0 },
+    { name: 'reviewRecords', schema: '++id,dict,createTime,isFinished', rowCount: 0 },
+    { name: 'reviewWordStates', schema: '++id,&[dict+word],dict,word,nextReviewAt,[dict+nextReviewAt],lastReviewedAt', rowCount: reviewRows.length },
+    { name: 'achievementEvents', schema: '&eventId,sourceRecordId,occurredAt,dict,word', rowCount: 0 },
+    { name: 'achievementStates', schema: '&achievementId,unlockedAt,seenAt', rowCount: 0 },
+  ]
+  return {
+    backupFormatVersion: 'qwerty-backup-v4',
+    metadata: { createdAt: '2026-12-25T00:00:00.000Z', source: { kind: 'account', accountId } },
+    workspaceData: {
+      database: {
+        formatName: 'dexie',
+        formatVersion: 1,
+        data: {
+          databaseName: 'RecordDB',
+          databaseVersion: 6,
+          tables: tableDefs,
+          data: [
+            { tableName: 'wordRecords', inbound: true, rows: wordRows },
+            { tableName: 'chapterRecords', inbound: true, rows: [] },
+            { tableName: 'reviewRecords', inbound: true, rows: [] },
+            { tableName: 'reviewWordStates', inbound: true, rows: reviewRows },
+            { tableName: 'achievementEvents', inbound: true, rows: [] },
+            { tableName: 'achievementStates', inbound: true, rows: [] },
+          ],
+        },
+      },
+      learnRuntime: { dailySessions: {} },
+      settings: { version: 1, values: { fontsize: { fontSize: 48 } } },
+      navigation: { currentDict: 'cet4', currentChapter: chapter },
+    },
+  }
+}
+
+test('PostgreSQL backend activates ONLY for exact branch=etest with MY_PG_URL and MY_PG_SECRET_KEY', () => {
+  assert.equal(isPostgresBackendActive({ branch: 'master', MY_PG_URL: 'https://pg.test', MY_PG_SECRET_KEY: 'sk_1' }), false)
+  assert.equal(isPostgresBackendActive({ branch: '', MY_PG_URL: 'https://pg.test', MY_PG_SECRET_KEY: 'sk_1' }), false)
+  assert.equal(isPostgresBackendActive({ branch: 'etest', MY_PG_URL: 'https://pg.test' }), false)
+  assert.equal(isPostgresBackendActive({ branch: 'etest', MY_PG_URL: 'https://pg.test', MY_PG_SECRET_KEY: 'sk_1' }), true)
+})
+
+test('createEdgeOnePgClient normalizes /rest/v1 URL and sends apikey + Bearer secret headers', async () => {
+  const seen = []
+  const client = createEdgeOnePgClient({
+    url: 'https://db.example.test/rest/v1/',
+    secretKey: 'sk_test_secret',
+    fetchImpl: async (url, init) => {
+      seen.push({ url, method: init.method, headers: init.headers, body: init.body })
+      return new Response(JSON.stringify([{ ok: true }]), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+  })
+  await client.select('qwerty_kv', { key: 'eq.foo', limit: '1' })
+  await client.rpc('qwerty_sql_commit', { p_owner_id: 'u1' })
+  assert.equal(seen[0].url, 'https://db.example.test/rest/v1/qwerty_kv?key=eq.foo&limit=1')
+  assert.equal(seen[0].headers.apikey, 'sk_test_secret')
+  assert.equal(seen[0].headers.Authorization, 'Bearer sk_test_secret')
+  assert.equal(seen[1].url, 'https://db.example.test/rest/v1/rpc/qwerty_sql_commit')
+  assert.equal(seen[1].method, 'POST')
+})
+
+test('full gateway auth, initial chunked import, 1-word incremental sync, blank restore, conflict merge, and account delete run with 0 Blob calls', async () => {
+  const pg = createMockPgClient()
+  const codec = await bundleTs('src/sync/sql-sync-codec.ts')
+  const v4 = await bundleTs('src/sync/workspace-v4.ts')
+  const execMod = await bundleTs('src/sync/sql-sync-executor.ts')
+
+  const call = async (path, { method = 'GET', token, body } = {}) => {
+    const headers = { Accept: 'application/json' }
+    if (token) headers.Authorization = 'Bearer ' + token
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    const req = new Request('https://t.smhe.cn/api' + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    const res = await onRequest({ request: req, env: { branch: 'etest' }, clientIp: '203.0.113.10', pgClient: pg })
+    const data = await res.json()
+    return { status: res.status, data }
+  }
+
+  // 1. Health advertises sql-sync-v1 & postgres backend
+  const health = await call('/health')
+  assert.equal(health.status, 200)
+  assert.ok(health.data.capabilities.includes('sql-sync-v1'))
+  assert.equal(health.data.storageBackend, 'postgres')
+
+  // 2. Register & login run 100% on qwerty_kv (zero EdgeOne Blob calls)
+  const reg = await call('/auth/register', {
+    method: 'POST',
+    body: { username: 'sql_user_1', password: 'StrongPassword123!', deviceId: 'dev-a' },
+  })
+  assert.equal(reg.status, 201)
+  const token = reg.data.token
+  const accountId = reg.data.user.userId
+  const me = await call('/auth/me', { token })
+  assert.equal(me.status, 200)
+  assert.equal(me.data.user.userId, accountId)
+
+  // 3. Initial import of 250 historical wordRecords + 30 reviewWordStates via executeSqlSyncV1
+  const initialWords = Array.from({ length: 250 }, (_, i) => ({
+    id: i + 1,
+    attemptId: `11111111-1111-4111-8111-${String(i + 1).padStart(12, '0')}`,
+    word: 'word-' + (i % 30),
+    dict: 'cet4',
+    chapter: Math.floor(i / 20),
+    timeStamp: 1800000000 + i,
+    timing: [120, 110, 95],
+    wrongCount: 0,
+    mistakes: {},
+  }))
+  const initialReviews = Array.from({ length: 30 }, (_, i) => ({
+    id: i + 1,
+    dict: 'cet4',
+    word: 'word-' + i,
+    nextReviewAt: 1800100000 + i * 60,
+    lastReviewedAt: 1800000000 + i,
+    reviewCount: 2,
+    stability: 4.5,
+    difficulty: 5.1,
+  }))
+  let localSnap = makeSnapshot(accountId, initialWords, initialReviews, 3)
+  let savedSqlState = null
+  let savedV2Baseline = null
+  let lastPullBytes = 0
+  let lastCommitBytes = 0
+
+  const makePort = (getLocal, setLocal, getState, setState, getV2, setV2) => ({
+    accountId,
+    registryGeneration: 1,
+    assertQuiescentOwner: async () => {},
+    flush: async () => {},
+    capture: async () => structuredClone(getLocal()),
+    readState: async () => structuredClone(getState()),
+    saveState: async s => { setState({ ...structuredClone(s), version: 1, syncedAt: new Date().toISOString() }) },
+    readV2Baseline: async () => structuredClone(getV2()),
+    compareAndSwapV2Baseline: async (_e, n) => { setV2(structuredClone(n)) },
+    getMeta: async () => (await call('/sync/sql/meta', { token })).data,
+    stage: async input => {
+      const r = await call('/sync/sql/stage', { method: 'POST', token, body: input })
+      assert.equal(r.status, 200)
+      return r.data
+    },
+    commit: async input => {
+      lastCommitBytes = Buffer.byteLength(JSON.stringify(input))
+      const r = await call('/sync/sql/commit', { method: 'POST', token, body: input })
+      if (r.status !== 200) {
+        const err = new Error(r.data.message || r.data.error)
+        err.status = r.status
+        err.code = r.data.error
+        throw err
+      }
+      return r.data
+    },
+    pull: async sinceSeq => {
+      const r = await call(`/sync/sql/pull?sinceSeq=${sinceSeq}&chunkLimit=50&reviewLimit=500`, { token })
+      assert.equal(r.status, 200)
+      lastPullBytes = Buffer.byteLength(JSON.stringify(r.data))
+      return r.data
+    },
+    saveSource: async () => {},
+    journal: {
+      pending: null,
+      read: async () => null,
+      stage: async j => {
+        setLocal(structuredClone(j.snapshot))
+        setV2({
+          accountId,
+          baseRevision: j.revision,
+          logicalFingerprint: j.fingerprint,
+          navigation: structuredClone(j.snapshot.workspaceData.navigation),
+        })
+      },
+      finalize: async () => {},
+    },
+    automaticMerge: {
+      build: async (local, remote) => {
+        // Simple union merge for unit test
+        const lw = local.workspaceData.database.data.data[0].rows
+        const rw = remote.workspaceData.database.data.data[0].rows
+        const byAttempt = new Map()
+        for (const r of [...rw, ...lw]) byAttempt.set(r.attemptId, r)
+        const mergedWords = [...byAttempt.values()].sort((a, b) => a.timeStamp - b.timeStamp).map((r, idx) => ({ ...r, id: idx + 1 }))
+        const lr = local.workspaceData.database.data.data[3].rows
+        const rr = remote.workspaceData.database.data.data[3].rows
+        const revMap = new Map()
+        for (const r of [...rr, ...lr]) {
+          const prev = revMap.get(r.dict + '\0' + r.word)
+          if (!prev || r.lastReviewedAt >= prev.lastReviewedAt) revMap.set(r.dict + '\0' + r.word, r)
+        }
+        const mergedReviews = [...revMap.values()].map((r, idx) => ({ ...r, id: idx + 1 }))
+        return makeSnapshot(accountId, mergedWords, mergedReviews, local.workspaceData.navigation.currentChapter)
+      },
+      archive: async () => {},
+    },
+  })
+
+  const portA = makePort(
+    () => localSnap, s => { localSnap = s },
+    () => savedSqlState, s => { savedSqlState = s },
+    () => savedV2Baseline, b => { savedV2Baseline = b },
+  )
+  const firstPush = await execMod.executeSqlSyncV1(portA)
+  assert.equal(firstPush.status, 'pushed')
+  assert.equal(firstPush.revision, 1)
+  assert.equal(pg.tables.chunks.size, 3) // 250 wordRecords -> 3 chunks (100, 100, 50)
+  assert.equal(pg.tables.reviews.size, 30)
+
+  // 4. Unchanged sync -> NOOP with 0 commit calls
+  const commitsBeforeNoop = pg.stats.sqlCommitCalls
+  const noop = await execMod.executeSqlSyncV1(portA)
+  assert.equal(noop.status, 'noop')
+  assert.equal(pg.stats.sqlCommitCalls, commitsBeforeNoop)
+
+  // 5. Study 1 new word on Device A -> single tiny incremental commit (~2 KB, NOT 250 rows!)
+  initialWords.push({
+    id: 251,
+    attemptId: '22222222-2222-4222-8222-000000000251',
+    word: 'word-0',
+    dict: 'cet4',
+    chapter: 3,
+    timeStamp: 1800009999,
+    timing: [100, 90],
+    wrongCount: 0,
+    mistakes: {},
+  })
+  initialReviews[0] = { ...initialReviews[0], reviewCount: 3, lastReviewedAt: 1800009999, nextReviewAt: 1800500000 }
+  localSnap = makeSnapshot(accountId, initialWords, initialReviews, 3)
+  const secondPush = await execMod.executeSqlSyncV1(portA)
+  assert.equal(secondPush.status, 'pushed')
+  assert.equal(secondPush.revision, 2)
+  assert.ok(lastCommitBytes < 4096, `Expected tiny incremental commit (<4 KiB), got ${lastCommitBytes} bytes`)
+  assert.equal(pg.tables.chunks.size, 4) // 3 historical chunks untouched + 1 tiny new chunk
+
+  // 6. Blank Device B restores ALL 251 wordRecords & 30 reviewWordStates with exact fingerprint match!
+  let deviceBSnap = makeSnapshot(accountId, [], [], 0)
+  let deviceBState = null
+  let deviceBV2 = null
+  const portB = makePort(
+    () => deviceBSnap, s => { deviceBSnap = s },
+    () => deviceBState, s => { deviceBState = s },
+    () => deviceBV2, b => { deviceBV2 = b },
+  )
+  const restoreB = await execMod.executeSqlSyncV1(portB)
+  assert.equal(restoreB.status, 'pull-reload-required')
+  assert.equal(restoreB.revision, 2)
+  assert.equal(await v4.workspaceFingerprintV4(deviceBSnap), await v4.workspaceFingerprintV4(localSnap))
+  assert.equal(deviceBSnap.workspaceData.database.data.data[0].rows.length, 251)
+  assert.equal(deviceBSnap.workspaceData.database.data.data[3].rows[0].reviewCount, 3)
+
+  // 7. Device A studies 1 more word -> Device B pulls ONLY delta (sinceSeq=2, tiny payload!)
+  initialWords.push({
+    id: 252,
+    attemptId: '33333333-3333-4333-8333-000000000252',
+    word: 'word-1',
+    dict: 'cet4',
+    chapter: 4,
+    timeStamp: 1800010500,
+    timing: [95],
+    wrongCount: 0,
+    mistakes: {},
+  })
+  initialReviews[1] = { ...initialReviews[1], reviewCount: 3, lastReviewedAt: 1800010500, nextReviewAt: 1800600000 }
+  localSnap = makeSnapshot(accountId, initialWords, initialReviews, 4)
+  const thirdPush = await execMod.executeSqlSyncV1(portA)
+  assert.equal(thirdPush.revision, 3)
+
+  const deltaPullB = await execMod.executeSqlSyncV1(portB)
+  assert.equal(deltaPullB.status, 'pull-reload-required')
+  assert.equal(deltaPullB.revision, 3)
+  assert.ok(lastPullBytes < 5000, `Expected tiny incremental pull (<5 KiB), got ${lastPullBytes} bytes`)
+  assert.equal(await v4.workspaceFingerprintV4(deviceBSnap), await v4.workspaceFingerprintV4(localSnap))
+  assert.equal(deviceBSnap.workspaceData.navigation.currentChapter, 4)
+
+  // 7b. Two-device offline conflict: A and B both study offline from rev 3 -> lossless merge
+  initialWords.push({
+    id: 253,
+    attemptId: '44444444-4444-4444-8444-000000000253',
+    word: 'word-2',
+    dict: 'cet4',
+    chapter: 4,
+    timeStamp: 1800011000,
+    timing: [88],
+    wrongCount: 0,
+    mistakes: {},
+  })
+  localSnap = makeSnapshot(accountId, initialWords, initialReviews, 4)
+  const pushA4 = await execMod.executeSqlSyncV1(portA)
+  assert.equal(pushA4.status, 'pushed')
+  assert.equal(pushA4.revision, 4)
+
+  const bWords = structuredClone(deviceBSnap.workspaceData.database.data.data[0].rows)
+  bWords.push({
+    id: 253,
+    attemptId: '55555555-5555-4555-8555-000000000254',
+    word: 'word-3',
+    dict: 'cet4',
+    chapter: 5,
+    timeStamp: 1800011200,
+    timing: [92],
+    wrongCount: 0,
+    mistakes: {},
+  })
+  deviceBSnap = makeSnapshot(accountId, bWords, structuredClone(deviceBSnap.workspaceData.database.data.data[3].rows), 5)
+  const mergeB5 = await execMod.executeSqlSyncV1(portB)
+  assert.equal(mergeB5.status, 'pull-reload-required')
+  assert.equal(mergeB5.automaticMerge, true)
+  assert.equal(mergeB5.revision, 5)
+  assert.equal(deviceBSnap.workspaceData.database.data.data[0].rows.length, 254)
+
+  const syncA5 = await execMod.executeSqlSyncV1(portA)
+  assert.equal(syncA5.status, 'pull-reload-required')
+  assert.equal(syncA5.revision, 5)
+  assert.equal(await v4.workspaceFingerprintV4(localSnap), await v4.workspaceFingerprintV4(deviceBSnap))
+  assert.equal(localSnap.workspaceData.database.data.data[0].rows.length, 254)
+
+  // 8. Idempotency replay & stale revision checks directly against /sync/sql/commit
+  const metaNow = (await call('/sync/sql/meta', { token })).data
+  const fpNow = await v4.workspaceFingerprintV4(localSnap)
+  const dbMeta = codec.extractDatabaseMeta(localSnap)
+  const stale = await call('/sync/sql/commit', {
+    method: 'POST',
+    token,
+    body: {
+      requestId: 'req-stale-0001',
+      baseRevision: 1,
+      logicalFingerprint: fpNow,
+      navigation: localSnap.workspaceData.navigation,
+      settings: localSnap.workspaceData.settings,
+      learnRuntime: localSnap.workspaceData.learnRuntime,
+      databaseMeta: dbMeta,
+      wordRecordCount: 252,
+    },
+  })
+  assert.equal(stale.status, 409)
+  assert.equal(stale.data.error, 'stale_revision')
+  assert.equal(stale.data.details.currentRevision, metaNow.revision)
+
+  const idemBody = {
+    requestId: 'req-idem-0001',
+    baseRevision: metaNow.revision,
+    logicalFingerprint: fpNow,
+    navigation: localSnap.workspaceData.navigation,
+    settings: localSnap.workspaceData.settings,
+    learnRuntime: localSnap.workspaceData.learnRuntime,
+    databaseMeta: dbMeta,
+    wordRecordCount: 252,
+  }
+  const c1 = await call('/sync/sql/commit', { method: 'POST', token, body: idemBody })
+  assert.equal(c1.status, 200)
+  assert.equal(c1.data.status, 'committed')
+  const c2 = await call('/sync/sql/commit', { method: 'POST', token, body: idemBody })
+  assert.equal(c2.status, 200)
+  assert.equal(c2.data.status, 'replayed')
+  assert.equal(c2.data.revision, c1.data.revision)
+
+  // 9. Account deletion removes ALL SQL rows cleanly
+  const del = await call('/auth/account', {
+    method: 'DELETE',
+    token,
+    body: { currentPassword: 'StrongPassword123!' },
+  })
+  assert.equal(del.status, 200)
+  assert.equal(pg.tables.accounts.size, 0)
+  assert.equal(pg.tables.chunks.size, 0)
+  assert.equal(pg.tables.reviews.size, 0)
+})

@@ -7,6 +7,8 @@ import { openAccountDialog } from './account-dialog-events'
 import { getSyncV2Meta } from './api'
 import { loadAuth } from './auth'
 import { blockAutoSyncEnabled, setBlockAutoSyncEnabled } from './learn-block-sync'
+import { getSqlSyncMeta, supportsSqlSyncV1 } from './sql-sync-api'
+import type { SqlSyncMeta } from './sql-sync-api'
 import type { RemoteSyncMeta } from './types'
 import { useAdministratorAccess } from './use-administrator-access'
 import { v4FailureCode } from './v4-failure-diagnostics'
@@ -27,6 +29,7 @@ export default function CloudSyncSetting({
 }: { navigateToTool?: (path: string) => void; disabled?: boolean } = {}) {
   const [workspace, setWorkspace] = useState<WorkspaceState>({ mode: 'loading' })
   const [remote, setRemote] = useState<RemoteSyncMeta | null>(null)
+  const [sqlRemote, setSqlRemote] = useState<SqlSyncMeta | null>(null)
   const [status, setStatus] = useState('')
   const [checking, setChecking] = useState(false)
   const [syncEachBlock, setSyncEachBlock] = useState(false)
@@ -74,10 +77,20 @@ export default function CloudSyncSetting({
     if (disabled || !loggedIn || !auth || expired || checking) return
     setChecking(true)
     setStatus('正在读取云端状态…')
-    void getSyncV2Meta(auth.token)
-      .then((meta) => {
-        setRemote(meta)
-        setStatus('云端状态已更新。')
+    void supportsSqlSyncV1()
+      .then((useSql) => {
+        if (useSql) {
+          return getSqlSyncMeta(auth.token).then((meta) => {
+            setSqlRemote(meta)
+            setRemote(null)
+            setStatus('云端 SQL 状态已更新。')
+          })
+        }
+        return getSyncV2Meta(auth.token).then((meta) => {
+          setRemote(meta)
+          setSqlRemote(null)
+          setStatus('云端状态已更新。')
+        })
       })
       .catch((error) => {
         appendDeveloperTrace({ scope: 'runtime', event: 'cloud-status-check-failed', details: { code: v4FailureCode(error) } })
@@ -125,6 +138,13 @@ export default function CloudSyncSetting({
               立即同步
             </button>
             {remote && <p>云端{remote.hasData ? '已有学习备份。' : '暂无学习备份。'}</p>}
+            {sqlRemote && (
+              <p>
+                {sqlRemote.hasData
+                  ? `云端 SQL 已有学习记录（第 ${sqlRemote.revision} 版，共 ${sqlRemote.wordRecordCount} 条作答）。`
+                  : '云端 SQL 暂无学习记录。'}
+              </p>
+            )}
             {status && <p role="status">{status}</p>}
           </>
         ))}

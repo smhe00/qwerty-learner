@@ -9,14 +9,16 @@ function nodeEnvironment() {
     ADMIN_USER_ID: process.env.ADMIN_USER_ID,
     IDLE_POLICY_START_AT: process.env.IDLE_POLICY_START_AT,
     IDLE_CLEANUP_EXECUTE: process.env.IDLE_CLEANUP_EXECUTE,
+    MY_PG_URL: process.env.MY_PG_URL,
+    MY_PG_SECRET_KEY: process.env.MY_PG_SECRET_KEY,
   }
 }
 /** Node Cloud Functions use process.env; Edge contexts may supply env directly. */
 export function runtimeEnvironment(contextEnv, nodeEnv = nodeEnvironment()) {
   const result = {}
-  // Limit Node fallback to deployment policy and account maintenance: storage/sync/CORS keep their existing
-  // configuration source, rather than activating unrelated legacy settings.
-  for (const key of ['branch', 'ADMIN_PASSWORD', 'ADMIN_USER_ID', 'IDLE_POLICY_START_AT', 'IDLE_CLEANUP_EXECUTE']) {
+  // Limit Node fallback to deployment policy, account maintenance, and bound MY_PG
+  // server credentials: storage/sync/CORS keep their existing configuration source.
+  for (const key of ['branch', 'ADMIN_PASSWORD', 'ADMIN_USER_ID', 'IDLE_POLICY_START_AT', 'IDLE_CLEANUP_EXECUTE', 'MY_PG_URL', 'MY_PG_SECRET_KEY']) {
     if (nodeEnv[key] !== undefined) result[key] = nodeEnv[key]
   }
   if (contextEnv && typeof contextEnv === 'object' && !Array.isArray(contextEnv)) {

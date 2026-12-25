@@ -6,12 +6,14 @@ import { getStore as nativeGetStore } from '@edgeone/pages-blob'
 import { HandoffError } from './session-handoff-barrier.js'
 import { StoppedOperationError } from './session-handoff-stopped.js'
 
-// Request-local instrumentation only. Mutual exclusion lives in Blob, never
+// Request-local instrumentation only. Mutual exclusion lives in Blob/PG, never
 // this AsyncLocalStorage or an in-process Map. No client headers can bypass it.
 const scopes = new AsyncLocalStorage()
+const pgStores = new AsyncLocalStorage()
 const reusableGetStore = createBlobClientFactory(nativeGetStore)
-const selectStore = options => circleBlobClientsEnabled() ? reusableGetStore(options) : nativeGetStore(options)
+const selectStore = options => pgStores.getStore() || (circleBlobClientsEnabled() ? reusableGetStore(options) : nativeGetStore(options))
 const rateLimitedContexts = new WeakSet()
+export const withPostgresStore = (store, fn) => (store ? pgStores.run(store, fn) : fn())
 export const markHandoffRateLimited = context => rateLimitedContexts.add(context)
 export const wasHandoffRateLimited = context => rateLimitedContexts.has(context)
 export const rawHandoffStore = options => profileCircleStore(selectStore(options))

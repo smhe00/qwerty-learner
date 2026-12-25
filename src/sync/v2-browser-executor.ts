@@ -53,6 +53,45 @@ export async function executePreMountManualSyncV2(
   }
   await recheck()
   const identity = { kind: 'account' as const, accountId }
+  const { supportsSqlSyncV1 } = await import('./sql-sync-api')
+  if (await supportsSqlSyncV1()) {
+    const [{ commitSqlSync, getSqlSyncMeta, pullAllSqlSyncDelta, stageSqlSyncBatch }, { loadSqlSyncState, saveSqlSyncState }, { executeSqlSyncV1 }] =
+      await Promise.all([
+        import('./sql-sync-api'),
+        import('./sql-sync-baseline'),
+        import('./sql-sync-executor'),
+      ])
+    const sqlOutcome = await executeSqlSyncV1({
+      accountId,
+      registryGeneration: boot.registry.generation,
+      assertQuiescentOwner: recheck,
+      flush: () => flushReviewRecordWrites(),
+      capture: () => captureWorkingWorkspaceV4(identity, 'sync'),
+      readState: () => loadSqlSyncState(accountId),
+      saveState: state => saveSqlSyncState(state),
+      readV2Baseline: () => loadSyncV2Baseline(accountId),
+      compareAndSwapV2Baseline: (expected, next) => compareAndSwapSyncV2Baseline(accountId, expected, next),
+      getMeta: () => getSqlSyncMeta(auth.token),
+      stage: input => stageSqlSyncBatch(auth.token, input),
+      commit: input => commitSqlSync(auth.token, input),
+      pull: sinceSeq => pullAllSqlSyncDelta(auth.token, sinceSeq),
+      saveSource: snapshot => saveWorkspaceToVault(identity, snapshot),
+      journal: syncV2PullJournalPort,
+      automaticMerge: {
+        build: async (local, remote, previous) => {
+          const { mergeAccountV4Snapshots } = await import('./automatic-v4-browser')
+          await recheck()
+          return mergeAccountV4Snapshots(local, remote, previous)
+        },
+        archive: async (local, remote, candidate) => {
+          const { archiveAutomaticV4Merge } = await import('./automatic-v4-archive')
+          await recheck()
+          await archiveAutomaticV4Merge(accountId, boot.registry.generation, local, remote, candidate)
+        },
+      },
+    })
+    return sqlOutcome
+  }
   const port: SyncV2ExecutionPort = {
     accountId,
     registryGeneration: boot.registry.generation,
