@@ -4,7 +4,7 @@
  * writers for capture, restore, and activation. A boot-time pending journal
  * MUST recover before the working DB is writable.
  */
-import { createDexieImportBlob } from '@/utils/db/dexie-import-blob'
+import { decodeV4Batches, restoreDexieTables } from './v4-dexie-restore'
 import {
   DAILY_SESSION_PREFIX,
   WORKSPACE_SETTING_KEYS,
@@ -97,13 +97,7 @@ async function verifyV4RoundTripInDisposableDatabase(
       ...original,
       data: { ...original.data, databaseName: name },
     }
-    await shadow.import(createDexieImportBlob(JSON.stringify(isolatedExport)), {
-      acceptNameDiff: false,
-      acceptVersionDiff: true,
-      acceptMissingTables: false,
-      acceptChangedPrimaryKey: false,
-      clearTablesBeforeImport: true,
-    })
+    await decodeV4Batches(shadow, isolatedExport)
     // The fast audit is deliberately JSON/canonical-payload based. It can
     // reject an otherwise faithful Typeson export if a persisted ReviewRecord
     // has shared Word[] objects or other losslessly cloneable IDB values.
@@ -249,14 +243,7 @@ export async function materializeAuditedM4CandidateV4(
       data: { ...original.data, databaseName: name } }
     currentStage = 'import'
     stage(currentStage)
-    await shadow.import(createDexieImportBlob(JSON.stringify(shadowExport)), {
-      acceptNameDiff: false,
-      acceptVersionDiff: true,
-      acceptMissingTables: false,
-      acceptChangedPrimaryKey: false,
-      overwriteValues: true,
-      clearTablesBeforeImport: true,
-    })
+    await decodeV4Batches(shadow, shadowExport)
     currentStage = 'readback'
     stage(currentStage)
     const sourceEntries = await Promise.all(
@@ -449,14 +436,7 @@ export async function restoreWorkingWorkspaceV4(
 
   // Import V4's validated Dexie payload directly. No V3 envelope,
   // conversion or legacy partial-table recovery path is involved.
-  await db.import(createDexieImportBlob(JSON.stringify(checked.workspaceData.database)), {
-    acceptVersionDiff: true,
-    acceptMissingTables: false,
-    acceptNameDiff: false,
-    acceptChangedPrimaryKey: false,
-    overwriteValues: true,
-    clearTablesBeforeImport: true,
-  })
+  await restoreDexieTables(db, checked.workspaceData.database)
   applyWorkspaceStorage(checked)
 }
 

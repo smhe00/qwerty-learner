@@ -287,6 +287,7 @@ export async function renderS2RecoveryUI(
         await verifyIdentity()
         await compareAndSwapSyncV2Baseline(accountId, oldBaseline, {
           accountId, baseRevision: uploaded.revision, logicalFingerprint: localFingerprint,
+          navigation: local.workspaceData.navigation,
         })
         sessionStorage.setItem('qwerty.s2.last-sync-result',
           '已按确认保留本机学习记录，云端现为 V4 revision ' + uploaded.revision + '。')

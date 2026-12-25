@@ -7,9 +7,10 @@
  */
 import crypto from 'node:crypto'
 import { gunzipSync } from 'node:zlib'
+import { v4Members } from './v4-gzip-members.js'
 
 export const V4_FORMAT = 'qwerty-backup-v4'
-const MAX_INFLATED_BYTES = 32 * 1024 * 1024
+
 const REQUIRED_TABLES = ['wordRecords','chapterRecords','reviewRecords',
   'reviewWordStates','achievementEvents','achievementStates']
 const SETTING_KEYS = new Set([
@@ -129,12 +130,21 @@ export function verifyCompressedV4(payload, expectedAccountId, claimedFingerprin
   }
   let inflated
   try {
-    inflated = gunzipSync(payload, { maxOutputLength: MAX_INFLATED_BYTES })
+    const parts = v4Members(payload)
+    const decoder = new TextDecoder('utf-8', { fatal: true })
+    const text = []
+    for (const { bytes, limit } of parts) {
+      const raw = gunzipSync(bytes, { maxOutputLength: limit })
+      if (parts.length > 1 && raw.length !== limit) throw Error('Incomplete V4 segment')
+      text.push(decoder.decode(raw, { stream: true }))
+    }
+    text.push(decoder.decode())
+    inflated = text.join('')
   } catch {
     throw Error('Invalid gzip V4 payload or maximum inflated size exceeded')
   }
   let snapshot
-  try { snapshot = JSON.parse(inflated.toString('utf8')) }
+  try { snapshot = JSON.parse(inflated) }
   catch { throw Error('V4 gzip payload is not valid JSON') }
   assertV4(snapshot, expectedAccountId)
   const logicalFingerprint = crypto.createHash('sha256')

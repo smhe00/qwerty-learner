@@ -219,6 +219,7 @@ export const syncV2PullJournalPort: PullJournalPort = {
         const nextBaseline: RawBaseline = {
           version: 1, accountId: pending.accountId,
           baseRevision: pending.revision, logicalFingerprint: pending.fingerprint,
+          navigation: pending.snapshot.workspaceData.navigation,
           syncedAt: new Date().toISOString(),
         }
         assertNextSyncV2Baseline(pending.accountId, pending.oldBaseline, nextBaseline)

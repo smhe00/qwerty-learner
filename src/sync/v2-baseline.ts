@@ -32,6 +32,10 @@ export function assertValidSyncV2Baseline(
     throw new Error('S2 baseline is missing or corrupt')
   }
   const item = baseline as Partial<SyncV2Baseline>
+  if (item.navigation !== undefined && (
+    typeof item.navigation?.currentDict !== 'string' || !item.navigation.currentDict.trim() ||
+    !Number.isSafeInteger(item.navigation.currentChapter) || item.navigation.currentChapter < 0
+  )) throw new Error('Invalid account baseline navigation')
   if (item.accountId !== accountId ||
       !Number.isSafeInteger(item.baseRevision) || Number(item.baseRevision) < 0 ||
       typeof item.logicalFingerprint !== 'string' ||
@@ -98,6 +102,7 @@ export async function loadSyncV2Baseline(
       accountId: record.accountId,
       baseRevision: record.baseRevision,
       logicalFingerprint: record.logicalFingerprint,
+      ...(record.navigation && { navigation: record.navigation }),
     }
   } finally { db.close() }
 }

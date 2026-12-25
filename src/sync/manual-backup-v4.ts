@@ -34,10 +34,11 @@ export function validateManualBackupV4(json: string): WorkspaceSnapshotV4 {
     formatName?: unknown
     data?: { tables?: Array<{ name?: string }> }
   }
-  if (database.formatName !== 'dexie' || !Array.isArray(database.data?.tables)) {
+  const tables = database.data?.tables
+  if (database.formatName !== 'dexie' || !Array.isArray(tables)) {
     throw new Error('V4 数据库结构不是有效的 Dexie 导出文件。')
   }
-  const available = new Set(database.data.tables.map(table => table.name))
+  const available = new Set(tables.map(table => table.name))
   const missing = DURABLE_BACKUP_TABLE_NAMES.filter(name => !available.has(name))
   if (missing.length) {
     throw new Error('V4 数据库缺少必要表：' + missing.join(', '))
@@ -90,10 +91,10 @@ export async function inspectManualBackupV4File(file: File): Promise<ManualV4Ins
   if (file.size > 128 * 1024 * 1024) {
     throw new Error('备份文件过大，请检查是否选择了正确的文件。')
   }
-  const pako = await import('pako')
+  const { inflateV4 } = await import('./v4-gzip')
   let json: string
   try {
-    json = pako.ungzip(await file.arrayBuffer(), { to: 'string' })
+    json = await inflateV4(new Uint8Array(await file.arrayBuffer()), true)
   } catch {
     throw new Error('文件不是有效的 gzip 备份。')
   }

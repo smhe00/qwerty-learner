@@ -26,6 +26,8 @@ export type SyncV2RemoteMeta = {
 export type SyncV2Baseline = {
   accountId: string
   baseRevision: number
+  /** Last verified starting position for three-way navigation reconciliation. */
+  navigation?: { currentDict: string; currentChapter: number }
   logicalFingerprint: string
 }
 

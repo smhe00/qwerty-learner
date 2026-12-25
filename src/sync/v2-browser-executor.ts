@@ -76,10 +76,10 @@ export async function executePreMountManualSyncV2(
     saveSource: snapshot => saveWorkspaceToVault(identity, snapshot),
     journal: syncV2PullJournalPort,
     automaticMerge: {
-      build: async (local, remote) => {
+      build: async (local, remote, previous) => {
         const { mergeAccountV4Snapshots } = await import('./automatic-v4-browser')
         await recheck()
-        return mergeAccountV4Snapshots(local, remote)
+        return mergeAccountV4Snapshots(local, remote, previous)
       },
       archive: async (local, remote, candidate) => {
         const { archiveAutomaticV4Merge } = await import('./automatic-v4-archive')

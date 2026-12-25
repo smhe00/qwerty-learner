@@ -15,7 +15,6 @@ import type { GuardedWorkspaceBoot } from './workspace-bootstrap'
 import type { WorkspaceIdentityV4 } from './workspace-v4'
 
 const MAX_GZIP_BYTES = 128 * 1024 * 1024
-const MAX_JSON_BYTES = 256 * 1024 * 1024
 
 function elt<K extends keyof HTMLElementTagNameMap>(tag: K, text = ''): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag)
@@ -32,28 +31,8 @@ async function inflateBackupFile(file: File): Promise<string> {
   if (!file.size || file.size > MAX_GZIP_BYTES) {
     throw new Error('V4 压缩文件为空或超过 128 MiB 限制。')
   }
-  const reader = file.stream().pipeThrough(new DecompressionStream('gzip')).getReader()
-  const chunks: Uint8Array[] = []
-  let length = 0
-  try {
-    for (;;) {
-      const result = await reader.read()
-      if (result.done) break
-      length += result.value.byteLength
-      if (length > MAX_JSON_BYTES) {
-        void reader.cancel('V4 文件解压后超过 256 MiB 上限')
-        throw new Error('V4 文件解压后超过 256 MiB 上限。')
-      }
-      chunks.push(result.value)
-    }
-  } finally { reader.releaseLock() }
-  const result = new Uint8Array(length)
-  let offset = 0
-  for (const item of chunks) {
-    result.set(item, offset)
-    offset += item.length
-  }
-  return new TextDecoder('utf-8', { fatal: true }).decode(result)
+  const { inflateV4 } = await import('./v4-gzip')
+  return inflateV4(new Uint8Array(await file.arrayBuffer()), true)
 }
 
 export async function renderManualV4ImportUI(

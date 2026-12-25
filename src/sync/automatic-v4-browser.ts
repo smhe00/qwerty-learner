@@ -7,7 +7,7 @@ import { assertRestorableWorkspaceV4 } from './workspace-v4'
 import type { WorkspaceSnapshotV4 } from './workspace-v4'
 import type { LearnDailySessionV1 } from '@/learn/daily-session'
 import { applyRecordClassMappings } from '@/utils/db/core'
-import { createDexieImportBlob } from '@/utils/db/dexie-import-blob'
+import { decodeV4Batches } from './v4-dexie-restore'
 import Dexie from 'dexie'
 import 'dexie-export-import'
 
@@ -41,13 +41,7 @@ async function openCopy(snapshot: WorkspaceSnapshotV4, names: Dexie[]): Promise<
   copy.version(original.data.databaseVersion).stores(Object.fromEntries(original.data.tables.map((t) => [t.name, t.schema])))
   applyRecordClassMappings(copy)
   const encoded = { ...original, data: { ...original.data, databaseName: name } }
-  await copy.import(createDexieImportBlob(JSON.stringify(encoded)), {
-    acceptNameDiff: false,
-    acceptVersionDiff: false,
-    acceptMissingTables: false,
-    acceptChangedPrimaryKey: false,
-    clearTablesBeforeImport: true,
-  })
+  await decodeV4Batches(copy, encoded, false)
   return copy
 }
 async function raw(db: Dexie): Promise<MergeTables> {
@@ -61,7 +55,29 @@ function dailyChoice(a: LearnDailySessionV1 | undefined, b: LearnDailySessionV1 
   if (!a && !b) throw Error('auto-merge-missing-daily-session')
   if (!a) return structuredClone(b as LearnDailySessionV1)
   if (!b) return structuredClone(a)
-  // Most recent cohort, then an actual completed/advanced session variant.
+  // Only combine completions inside the same frozen plan. The common
+  // offline prefix and repeated deliveries count once, including active time.
+  const plan = (session: LearnDailySessionV1) => mergeValueKey([
+    session.sessionId, session.dict, session.dateKey, session.startedAt, session.dailyNewTarget,
+    session.plannedNewWords, session.plannedNewWordNames ?? [], session.optionalNewWordNames ?? [], session.plannedReviewWords,
+    session.carryOverAcquisitionWords, session.extraRoundWordNames ?? [], session.extraRoundStartedAt ?? 0,
+  ])
+  if (a.sessionId && plan(a) === plan(b) && a.status === b.status &&
+      Array.isArray(a.completedBlockIds) && Array.isArray(b.completedBlockIds) &&
+      a.blockCount === a.completedBlockIds.length && b.blockCount === b.completedBlockIds.length) {
+    const completed = Array.from(new Set([...a.completedBlockIds, ...b.completedBlockIds])).sort()
+    const chosen = structuredClone(mergeValueKey(a) >= mergeValueKey(b) ? a : b)
+    chosen.completedBlockIds = completed
+    chosen.blockCount = completed.length
+    chosen.accumulatedActiveSeconds = Math.max(a.accumulatedActiveSeconds, b.accumulatedActiveSeconds)
+    if (a.celebratedMilestones || b.celebratedMilestones) {
+      chosen.celebratedMilestones = Array.from(new Set([
+        ...(a.celebratedMilestones ?? []), ...(b.celebratedMilestones ?? []),
+      ])).sort((x, y) => x - y)
+    }
+    return chosen
+  }
+  // Different plans retain a single internally consistent session.
   const score = (s: LearnDailySessionV1) => [
     s.startedAt ?? 0,
     s.status === 'completed' ? 1 : 0,
@@ -75,7 +91,21 @@ function dailyChoice(a: LearnDailySessionV1 | undefined, b: LearnDailySessionV1 
   }
   return structuredClone(mergeValueKey(a) >= mergeValueKey(b) ? a : b)
 }
-export async function mergeAccountV4Snapshots(local: WorkspaceSnapshotV4, remote: WorkspaceSnapshotV4): Promise<WorkspaceSnapshotV4> {
+type Navigation = WorkspaceSnapshotV4['workspaceData']['navigation']
+
+// A chapter is a typing cursor. Intentional returns to earlier chapters are valid.
+// Both originals are archived by the guarded executor before publishing a merge.
+export function mergeNavigation(local: Navigation, remote: Navigation, previous?: Navigation): Navigation {
+  const unchanged = previous && previous.currentDict === local.currentDict &&
+    previous.currentChapter === local.currentChapter
+  return structuredClone(unchanged ? remote : local)
+}
+
+export async function mergeAccountV4Snapshots(
+  local: WorkspaceSnapshotV4,
+  remote: WorkspaceSnapshotV4,
+  previous?: Navigation,
+): Promise<WorkspaceSnapshotV4> {
   const a = shape(local),
     b = shape(remote)
   if (
@@ -122,8 +152,7 @@ export async function mergeAccountV4Snapshots(local: WorkspaceSnapshotV4, remote
       ...structuredClone(local.workspaceData.settings.values),
       ...structuredClone(remote.workspaceData.settings.values),
     }
-    // Concurrent navigation has no learning evidence; use the published cloud choice.
-    candidate.workspaceData.navigation = structuredClone(remote.workspaceData.navigation)
+    candidate.workspaceData.navigation = mergeNavigation(local.workspaceData.navigation, remote.workspaceData.navigation, previous)
     const daily: typeof candidate.workspaceData.learnRuntime.dailySessions = Object.create(null)
     for (const dict of Array.from(
       new Set([

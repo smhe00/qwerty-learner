@@ -51,13 +51,13 @@ export type SyncV2ExecutionPort = {
   journal: PullJournalPort
   /** Optional only for callers that provide audited full-snapshot arbitration. */
   automaticMerge?: {
-    build(local: WorkspaceSnapshotV4, remote: WorkspaceSnapshotV4): Promise<WorkspaceSnapshotV4>
+    build(local: WorkspaceSnapshotV4, remote: WorkspaceSnapshotV4, previous?: SyncV2Baseline['navigation']): Promise<WorkspaceSnapshotV4>
     archive(local: WorkspaceSnapshotV4, remote: WorkspaceSnapshotV4, candidate: WorkspaceSnapshotV4): Promise<void>
   }
 }
 
-function base(accountId: string, revision: number, hash: string): SyncV2Baseline {
-  return { accountId, baseRevision: revision, logicalFingerprint: hash }
+function base(accountId: string, revision: number, hash: string, snapshot: WorkspaceSnapshotV4): SyncV2Baseline {
+  return { accountId, baseRevision: revision, logicalFingerprint: hash, navigation: structuredClone(snapshot.workspaceData.navigation) }
 }
 const SHA256 = /^[a-f0-9]{64}$/
 
@@ -65,10 +65,10 @@ export async function payloadV4(snapshot: WorkspaceSnapshotV4): Promise<{
   bytes: Uint8Array
   checksum: string
 }> {
-  const pako = await import('pako')
+  const { compressCloudV4 } = await import('./v4-gzip')
   const raw = new TextEncoder().encode(JSON.stringify(snapshot))
   recordPerfSize('sync', 'payload-raw', raw.byteLength)
-  const compressed = await timePerfStage('sync', 'gzip-compression', async () => pako.gzip(raw))
+  const compressed = await timePerfStage('sync', 'gzip-compression', () => compressCloudV4(raw))
   recordPerfSize('sync', 'payload-gzip', compressed.byteLength)
   const checksum = await sha256Hex(compressed)
   return { bytes: compressed, checksum }
@@ -132,7 +132,7 @@ export async function executeManualSyncV2(port: SyncV2ExecutionPort): Promise<S2
     await port.assertQuiescentOwner()
     const cloud = await timePerfStage('sync', 'merge-download', () => port.getSnapshot(remote))
     const other = await timePerfStage('sync', 'merge-verify-cloud', () => verifyDownloadedWorkspaceV4(port.accountId, remote, cloud))
-    const candidate = await timePerfStage('sync', 'merge-build', () => automaticMerge.build(local, other))
+    const candidate = await timePerfStage('sync', 'merge-build', () => automaticMerge.build(local, other, baseline?.navigation))
     assertRestorableWorkspaceV4(candidate)
     if (candidate.metadata.source.kind !== 'account' || candidate.metadata.source.accountId !== port.accountId) {
       throw Error('Automatic V4 merge candidate owner mismatch')
@@ -188,7 +188,7 @@ export async function executeManualSyncV2(port: SyncV2ExecutionPort): Promise<S2
         throw Error('Automatic V4 merge local changed before baseline commit')
       }
       await port.assertQuiescentOwner()
-      await port.compareAndSwapBaseline(baseline, base(port.accountId, revision, fingerprint))
+      await port.compareAndSwapBaseline(baseline, base(port.accountId, revision, fingerprint, candidate))
       return { status: 'pushed', revision }
     }
     await timePerfStage('sync', 'merge-stage-journal', () =>
@@ -235,7 +235,7 @@ export async function executeManualSyncV2(port: SyncV2ExecutionPort): Promise<S2
     // canonical local and cloud fingerprints were proven equal.
     if (activeRemote.hasData) {
       await port.assertQuiescentOwner()
-      await port.compareAndSwapBaseline(baseline, base(port.accountId, activeRemote.revision, preflight.localFingerprint))
+      await port.compareAndSwapBaseline(baseline, base(port.accountId, activeRemote.revision, preflight.localFingerprint, local))
     }
     return { status: 'noop', revision: activeRemote.revision }
   }
@@ -264,7 +264,7 @@ export async function executeManualSyncV2(port: SyncV2ExecutionPort): Promise<S2
       throw new Error('S2 V4 Push response integrity or revision mismatch')
     }
     await port.assertQuiescentOwner()
-    await port.compareAndSwapBaseline(baseline, base(port.accountId, uploaded.revision, preflight.localFingerprint))
+    await port.compareAndSwapBaseline(baseline, base(port.accountId, uploaded.revision, preflight.localFingerprint, local))
     return { status: 'pushed', revision: uploaded.revision }
   }
   // Pull never selects an arbitrary older cloud revision after discovery.

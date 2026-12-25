@@ -7,12 +7,12 @@
  * crash-journaled pull executor may restore anything.
  */
 import { assertRestorableWorkspaceV4, parseWorkspaceV4, workspaceFingerprintV4 } from './workspace-v4'
+import { inflateV4 } from './v4-gzip'
 import { sha256Hex } from './sha256-compat'
 import type { WorkspaceSnapshotV4 } from './workspace-v4'
 import type { RemoteBinarySnapshot, RemoteSnapshot, RemoteSyncMeta } from './types'
 
 const MAX_COMPRESSED_BYTES = 16 * 1024 * 1024
-const MAX_INFLATED_BYTES = 32 * 1024 * 1024
 const SHA256 = /^[a-f0-9]{64}$/
 
 async function digest(bytes: Uint8Array): Promise<string> {
@@ -33,36 +33,6 @@ function decodeBase64(encoded: string): Uint8Array {
   for (let i = 0; i < binary.length; i++) result[i] = binary.charCodeAt(i)
   if (result.byteLength > MAX_COMPRESSED_BYTES) throw new Error('V4 compressed snapshot too large')
   return result
-}
-
-async function boundedInflate(payload: Uint8Array): Promise<string> {
-  // Streams allow an upper bound BEFORE materializing the full decompressed
-  // content; unlike a single-buffer gzip call, they reject zip bombs early.
-  const input = new Blob([payload]).stream()
-  const output = input.pipeThrough(new DecompressionStream('gzip'))
-  const reader = output.getReader()
-  const parts: Uint8Array[] = []
-  let length = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      length += value.byteLength
-      if (length > MAX_INFLATED_BYTES) {
-        await reader.cancel('V4 inflated payload exceeds maximum')
-        throw new Error('V4 inflated snapshot exceeds maximum size')
-      }
-      parts.push(value)
-    }
-  } catch (error) {
-    throw error instanceof Error ? error : new Error('V4 gzip stream is invalid')
-  } finally {
-    reader.releaseLock()
-  }
-  const merged = new Uint8Array(length)
-  let offset = 0
-  for (const part of parts) { merged.set(part, offset); offset += part.byteLength }
-  return new TextDecoder('utf-8', { fatal: true }).decode(merged)
 }
 
 export async function verifyDownloadedWorkspaceV4(
@@ -92,7 +62,7 @@ export async function verifyDownloadedWorkspaceV4(
       await digest(compressed) !== observedMeta.payloadSha256) {
     throw new Error('V4 cloud compressed payload checksum or size mismatch')
   }
-  const json = await boundedInflate(compressed)
+  const json = await inflateV4(compressed)
   const snapshot = parseWorkspaceV4(json)
   assertRestorableWorkspaceV4(snapshot)
   if (snapshot.metadata.source.kind !== 'account' ||

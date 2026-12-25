@@ -1,3 +1,6 @@
+import { payloadV4 } from '../../src/sync/v2-manual-executor'
+import { verifyDownloadedWorkspaceV4 } from '../../src/sync/v2-verify-remote'
+import { restoreDexieTables } from '../../src/sync/v4-dexie-restore'
 import { rememberDurableRemoteAttempts, stageDurableAttempts, inspectEventOutbox } from '../../src/sync/multi-device-outbox-idb'
 import { processLiveLearnSessionCompletion, recordVoluntaryContinueIntent } from '../../src/achievement/engine'
 import { getAchievementSessionId } from '../../src/achievement/session'
@@ -316,6 +319,9 @@ async function inspectTableContract() {
   processLiveLearnSessionCompletion,
   recordVoluntaryContinueIntent,
   seed,
+  payloadV4,
+  verifyDownloadedWorkspaceV4,
+  restoreDexieTables,
   mergeAccountV4Snapshots,
   archiveAutomaticV4Merge,
   poisonBeforeRestore,
