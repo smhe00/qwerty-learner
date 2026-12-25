@@ -285,7 +285,8 @@ export async function prepareGuardedWorkspaceBoot(
     // Blob listing as evidence of whole-account convergence.
     // Retaining local edits must not immediately publish them through M3's
     // alternate startup path. Scheduled/background and explicit sync remain owners.
-    if (!options.localOnly && !passiveAccountReturn && !uploadDeferred && registry.active.kind === 'account' && learningEventSyncEnabled() && startupSyncTimeRemaining()) {
+    const sqlSyncActive = await import('./sql-sync-api').then((m) => m.supportsSqlSyncV1()).catch(() => false)
+    if (!sqlSyncActive && !options.localOnly && !passiveAccountReturn && !uploadDeferred && registry.active.kind === 'account' && learningEventSyncEnabled() && startupSyncTimeRemaining()) {
       try {
         const { adoptWitnessedM3AtGuardedBoot } = await import('./m4-witnessed-prefix-browser')
         report(onStage, 'verifying-history')

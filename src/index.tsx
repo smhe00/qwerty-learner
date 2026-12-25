@@ -541,7 +541,8 @@ async function start(): Promise<void> {
       // Only an S1-owned account on an approved cloud origin, never Pages.
       // Background scans recover crashes after the WordRecord commit without
       // modifying any snapshot. The browser adapter rechecks ownership.
-      if (boot.registry.active.kind === 'account' && learningEventSyncEnabled()) {
+      const sqlSyncActive = await import('./sync/sql-sync-api').then((m) => m.supportsSqlSyncV1()).catch(() => false)
+      if (!sqlSyncActive && boot.registry.active.kind === 'account' && learningEventSyncEnabled()) {
         try {
           const { startEtestM3BackgroundMonitor } = await import('./sync/m3-background-browser')
           // A cloud-baseline match retains local edits until normal sync triggers;
