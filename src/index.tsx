@@ -542,6 +542,13 @@ async function start(): Promise<void> {
       // Background scans recover crashes after the WordRecord commit without
       // modifying any snapshot. The browser adapter rechecks ownership.
       const sqlSyncActive = await import('./sync/sql-sync-api').then((m) => m.supportsSqlSyncV1()).catch(() => false)
+      if (sqlSyncActive && boot.registry.active.kind === 'account' && learningEventSyncEnabled()) {
+        void import('./sync/sql-background-sync')
+          .then(({ installBackgroundSqlSyncListeners }) => installBackgroundSqlSyncListeners())
+          .catch(() => {
+            /* Optional background SQL sync cannot block mounted learning. */
+          })
+      }
       if (!sqlSyncActive && boot.registry.active.kind === 'account' && learningEventSyncEnabled()) {
         try {
           const { startEtestM3BackgroundMonitor } = await import('./sync/m3-background-browser')

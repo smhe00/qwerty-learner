@@ -322,6 +322,44 @@ export function createSqlSyncService(pgClient) {
       const chunkLimit = Math.max(1, Math.min(50, Number(options.chunkLimit) || 30))
       const reviewLimit = Math.max(1, Math.min(500, Number(options.reviewLimit) || 400))
 
+      // Prefer single-round-trip v2 RPC (decodes bytea payload_bin directly to compact Base64).
+      // Gracefully fall back to v1 3-query path if database has not run the v2 upgrade script yet.
+      try {
+        const rpcRes = await pgClient.rpc('qwerty_sql_pull', {
+          p_owner_id: ownerId,
+          p_since_seq: sinceSeq,
+          p_chunk_offset: chunkOffset,
+          p_review_offset: reviewOffset,
+          p_chunk_limit: chunkLimit,
+          p_review_limit: reviewLimit,
+        }, { retryable: true })
+        if (rpcRes && typeof rpcRes === 'object' && typeof rpcRes.hasData === 'boolean') {
+          return {
+            hasData: rpcRes.hasData,
+            revision: Number(rpcRes.revision || 0),
+            seq: Number(rpcRes.seq || 0),
+            logicalFingerprint: rpcRes.logicalFingerprint || null,
+            navigation: rpcRes.navigation || null,
+            settings: rpcRes.settings || null,
+            learnRuntime: rpcRes.learnRuntime || null,
+            databaseMeta: rpcRes.databaseMeta || null,
+            wordRecordCount: Number(rpcRes.wordRecordCount || 0),
+            updatedAt: rpcRes.updatedAt || null,
+            chunks: Array.isArray(rpcRes.chunks) ? rpcRes.chunks : [],
+            reviewStates: Array.isArray(rpcRes.reviewStates) ? rpcRes.reviewStates : [],
+            hasMoreChunks: Boolean(rpcRes.hasMoreChunks),
+            nextChunkOffset: Number(rpcRes.nextChunkOffset || 0),
+            hasMoreReviews: Boolean(rpcRes.hasMoreReviews),
+            nextReviewOffset: Number(rpcRes.nextReviewOffset || 0),
+            storageBackend: 'postgres',
+          }
+        }
+      } catch (error) {
+        if (!(error?.status === 404 || error?.code === 'RESOURCE_NOT_EXPOSED' || error?.code === 'PGRST202')) {
+          throw error
+        }
+      }
+
       const accountRows = await pgClient.select('qwerty_sync_accounts', {
         select: 'owner_id,revision,next_seq,logical_fingerprint,navigation,settings,learn_runtime,database_meta,word_record_count,updated_at',
         owner_id: `eq.${ownerId}`,

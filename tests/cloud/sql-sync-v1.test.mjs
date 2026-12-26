@@ -191,6 +191,56 @@ function createMockPgClient() {
         receipts.set(rKey, { owner_id: owner, request_id: p.p_request_id, body_sha256: p.p_body_sha256, revision: newRev, seq: newSeq })
         return { ok: true, status: 'committed', revision: newRev, seq: newSeq, stagedChunks: stagedChunkCount, stagedReviews: stagedReviewCount }
       }
+      if (fnName === 'qwerty_sql_pull') {
+        client.stats.sqlPullCalls++
+        const owner = p.p_owner_id
+        const head = accounts.get(owner)
+        if (!head || head.revision <= 0) {
+          return {
+            hasData: false, revision: 0, seq: 0, chunks: [], reviewStates: [],
+            hasMoreChunks: false, nextChunkOffset: 0, hasMoreReviews: false, nextReviewOffset: 0,
+          }
+        }
+        const sinceSeq = Number(p.p_since_seq || 0)
+        const cOff = Number(p.p_chunk_offset || 0)
+        const rOff = Number(p.p_review_offset || 0)
+        const cLim = Number(p.p_chunk_limit || 30)
+        const rLim = Number(p.p_review_limit || 400)
+        const cAll = sortAndSlice(
+          filterRows([...chunks.values()], { owner_id: `eq.${owner}`, seq: `gt.${sinceSeq}` }),
+          { order: 'seq.asc,table_name.asc,chunk_id.asc' },
+        )
+        const rAll = sortAndSlice(
+          filterRows([...reviews.values()], { owner_id: `eq.${owner}`, seq: `gt.${sinceSeq}` }),
+          { order: 'seq.asc,dict.asc,word.asc' },
+        )
+        const cSlice = cAll.slice(cOff, cOff + cLim + 1)
+        const rSlice = rAll.slice(rOff, rOff + rLim + 1)
+        return {
+          hasData: true,
+          revision: head.revision,
+          seq: head.next_seq,
+          logicalFingerprint: head.logical_fingerprint,
+          navigation: structuredClone(head.navigation),
+          settings: structuredClone(head.settings),
+          learnRuntime: structuredClone(head.learn_runtime),
+          databaseMeta: structuredClone(head.database_meta),
+          wordRecordCount: head.word_record_count,
+          updatedAt: head.updated_at,
+          chunks: cSlice.slice(0, cLim).map(row => ({
+            tableName: row.table_name, chunkId: row.chunk_id, seq: row.seq,
+            recordCount: row.record_count, payloadGz: row.payload_gz, payloadSha256: row.payload_sha256,
+          })),
+          reviewStates: rSlice.slice(0, rLim).map(row => ({
+            dict: row.dict, word: row.word, seq: row.seq, nextReviewAt: row.next_review_at,
+            lastReviewedAt: row.last_reviewed_at, reviewCount: row.review_count, payload: structuredClone(row.payload),
+          })),
+          hasMoreChunks: cSlice.length > cLim,
+          nextChunkOffset: cOff + Math.min(cSlice.length, cLim),
+          hasMoreReviews: rSlice.length > rLim,
+          nextReviewOffset: rOff + Math.min(rSlice.length, rLim),
+        }
+      }
       if (fnName === 'qwerty_sql_delete_account') {
         const owner = p.p_owner_id
         for (const m of [stageChunks, stageReviews, receipts, chunks, reviews]) {
@@ -425,7 +475,7 @@ test('full gateway auth, initial chunked import, 1-word incremental sync, blank 
   const firstPush = await execMod.executeSqlSyncV1(portA)
   assert.equal(firstPush.status, 'pushed')
   assert.equal(firstPush.revision, 1)
-  assert.equal(pg.tables.chunks.size, 3) // 250 wordRecords -> 3 chunks (100, 100, 50)
+  assert.equal(pg.tables.chunks.size, 1) // 250 wordRecords -> 1 compact 400-row chunk
   assert.equal(pg.tables.reviews.size, 30)
 
   // 4. Unchanged sync -> NOOP with 0 commit calls
@@ -452,7 +502,7 @@ test('full gateway auth, initial chunked import, 1-word incremental sync, blank 
   assert.equal(secondPush.status, 'pushed')
   assert.equal(secondPush.revision, 2)
   assert.ok(lastCommitBytes < 4096, `Expected tiny incremental commit (<4 KiB), got ${lastCommitBytes} bytes`)
-  assert.equal(pg.tables.chunks.size, 4) // 3 historical chunks untouched + 1 tiny new chunk
+  assert.equal(pg.tables.chunks.size, 2) // 1 historical chunk untouched + 1 tiny new chunk
 
   // 6. Blank Device B restores ALL 251 wordRecords & 30 reviewWordStates with exact fingerprint match!
   let deviceBSnap = makeSnapshot(accountId, [], [], 0)

@@ -75,7 +75,8 @@ type DexieExportShape = {
   }
 }
 
-const CHUNK_ROW_SIZE = 100
+const CHUNK_ROW_SIZE = 400
+const MAX_CHUNK_COMPRESSED_BYTES = 200 * 1024
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -146,6 +147,33 @@ export async function compressSqlChunk(
   }
 }
 
+/**
+ * Adaptively packs rows into compact ~400-row gzip chunks, automatically
+ * splitting smaller if a high-telemetry slice ever exceeds 200 KiB compressed.
+ */
+async function packAdaptiveSqlChunks(
+  tableName: SqlChunkTableName,
+  rows: Array<Record<string, unknown>>,
+): Promise<SqlSyncChunkPayload[]> {
+  const out: SqlSyncChunkPayload[] = []
+  async function emitSlice(slice: Array<Record<string, unknown>>): Promise<void> {
+    if (slice.length === 0) return
+    const chunk = await compressSqlChunk(tableName, slice)
+    const approxBytes = Math.ceil((chunk.payloadGz.length * 3) / 4)
+    if (approxBytes > MAX_CHUNK_COMPRESSED_BYTES && slice.length > 1) {
+      const mid = Math.ceil(slice.length / 2)
+      await emitSlice(slice.slice(0, mid))
+      await emitSlice(slice.slice(mid))
+      return
+    }
+    out.push(chunk)
+  }
+  for (let i = 0; i < rows.length; i += CHUNK_ROW_SIZE) {
+    await emitSlice(rows.slice(i, i + CHUNK_ROW_SIZE))
+  }
+  return out
+}
+
 export async function decompressSqlChunk(chunk: SqlSyncChunkPayload): Promise<Array<Record<string, unknown>>> {
   const bytes = base64ToBytes(chunk.payloadGz)
   if (await sha256Hex(bytes) !== chunk.payloadSha256) {
@@ -183,7 +211,10 @@ export function extractDatabaseMeta(snapshot: WorkspaceSnapshotV4): SqlSyncDatab
   }
 }
 
-export async function buildSqlSyncIndex(snapshot: WorkspaceSnapshotV4): Promise<SqlSyncLocalIndex> {
+export async function buildSqlSyncIndex(
+  snapshot: WorkspaceSnapshotV4,
+  previousIndex: SqlSyncLocalIndex | null = null,
+): Promise<SqlSyncLocalIndex> {
   const db = getExportShape(snapshot)
   const wordKeys: Record<string, string> = Object.create(null)
   const auxHashes: SqlSyncLocalIndex['auxHashes'] = {
@@ -198,7 +229,10 @@ export async function buildSqlSyncIndex(snapshot: WorkspaceSnapshotV4): Promise<
     if (table.tableName === 'wordRecords') {
       for (const row of table.rows) {
         const key = stableRowKey('wordRecords', row)
-        wordKeys[key] = await sha256Hex(new TextEncoder().encode(stableStringify(row)))
+        // wordRecords with immutable attemptId are append-only; reuse prior digest
+        // to avoid re-hashing 40,000+ historical attempts on every incremental sync.
+        const prior = previousIndex && key.startsWith('a:') ? previousIndex.wordKeys[key] : undefined
+        wordKeys[key] = prior ?? (await sha256Hex(new TextEncoder().encode(stableStringify(row))))
       }
     } else if (table.tableName === 'reviewWordStates') {
       for (const row of table.rows) {
@@ -210,7 +244,10 @@ export async function buildSqlSyncIndex(snapshot: WorkspaceSnapshotV4): Promise<
       const name = table.tableName as Exclude<SqlChunkTableName, 'wordRecords'>
       for (const row of table.rows) {
         const key = stableRowKey(name, row)
-        auxHashes[name][key] = await sha256Hex(new TextEncoder().encode(stableStringify(row)))
+        const prior = name === 'achievementEvents' && previousIndex && key.startsWith('e:')
+          ? previousIndex.auxHashes.achievementEvents?.[key]
+          : undefined
+        auxHashes[name][key] = prior ?? (await sha256Hex(new TextEncoder().encode(stableStringify(row))))
       }
     }
   }
@@ -232,7 +269,7 @@ export async function computeSqlSyncDelta(
   previousIndex: SqlSyncLocalIndex | null,
 ): Promise<SqlSyncDelta> {
   const db = getExportShape(snapshot)
-  const nextIndex = await buildSqlSyncIndex(snapshot)
+  const nextIndex = await buildSqlSyncIndex(snapshot, previousIndex)
   const chunks: SqlSyncChunkPayload[] = []
   const reviewStates: SqlSyncReviewStatePayload[] = []
   let wordRecordCount = 0
@@ -279,9 +316,7 @@ export async function computeSqlSyncDelta(
           changed.push(row)
         }
       }
-      for (let i = 0; i < changed.length; i += CHUNK_ROW_SIZE) {
-        chunks.push(await compressSqlChunk('wordRecords', changed.slice(i, i + CHUNK_ROW_SIZE)))
-      }
+      chunks.push(...(await packAdaptiveSqlChunks('wordRecords', changed)))
     } else if (table.tableName === 'reviewWordStates') {
       for (const row of table.rows) {
         const dict = String(row.dict ?? '')
@@ -312,9 +347,7 @@ export async function computeSqlSyncDelta(
           changed.push(row)
         }
       }
-      for (let i = 0; i < changed.length; i += CHUNK_ROW_SIZE) {
-        chunks.push(await compressSqlChunk(name, changed.slice(i, i + CHUNK_ROW_SIZE)))
-      }
+      chunks.push(...(await packAdaptiveSqlChunks(name, changed)))
     }
   }
 

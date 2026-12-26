@@ -30,10 +30,17 @@ export async function commitBrowserWordRecord(
       },
       {
         name: 'event-publication',
-        run: () => {
+        run: async () => {
           if (!learningEventSyncEnabled()) return
+          const { supportsSqlSyncV1 } = await import('@/sync/sql-sync-api')
+          if (await supportsSqlSyncV1()) {
+            const { scheduleBackgroundSqlSync } = await import('@/sync/sql-background-sync')
+            scheduleBackgroundSqlSync()
+            return
+          }
           // Publication recovery still scans durable raw events after a crash.
-          return import('@/sync/m3-publication-browser').then(({ scheduleEtestM3Publication }) => scheduleEtestM3Publication())
+          const { scheduleEtestM3Publication } = await import('@/sync/m3-publication-browser')
+          return scheduleEtestM3Publication()
         },
       },
       {
