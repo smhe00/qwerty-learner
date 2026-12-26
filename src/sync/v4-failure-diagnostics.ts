@@ -63,6 +63,13 @@ const CODES = new Set<string>([
   'type-error',
   'idb-error',
   'startup-sync-budget-exhausted',
+  'sql_sync_error',
+  'stale_pull_revision',
+  'sql_pull_pagination_limit',
+  'DATABASE_UNAVAILABLE',
+  'sql-fingerprint-mismatch',
+  'sql-chunk-checksum',
+  'sql-incomplete-head',
   'unknown',
 ])
 const MESSAGES: Record<string, string> = {
@@ -91,6 +98,10 @@ export function v4FailureCode(error: unknown): string {
       if (Object.prototype.hasOwnProperty.call(MESSAGES, e.message)) return MESSAGES[e.message]
       if (e.message.startsWith('Backup V4 source/export') || e.message.startsWith('Backup V4 independent roundtrip'))
         return 'local-lossless-audit'
+      if (e.message.startsWith('SQL assembled workspace fingerprint mismatch')) return 'sql-fingerprint-mismatch'
+      if (e.message.startsWith('SQL sync chunk SHA-256 mismatch') || e.message.startsWith('SQL sync chunk row count mismatch'))
+        return 'sql-chunk-checksum'
+      if (e.message === 'Cloud SQL pull returned incomplete workspace head') return 'sql-incomplete-head'
     }
     if (e?.name === 'QuotaExceededError') return 'quota-exceeded'
     if (e?.name === 'AbortError') return 'request-aborted'

@@ -783,8 +783,8 @@ async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body
           sinceSeq: intParam('sinceSeq', 0),
           chunkOffset: intParam('chunkOffset', 0),
           reviewOffset: intParam('reviewOffset', 0),
-          chunkLimit: intParam('chunkLimit', 30),
-          reviewLimit: intParam('reviewLimit', 400),
+          chunkLimit: intParam('chunkLimit', 6),
+          reviewLimit: intParam('reviewLimit', 200),
         })
         return json({ ok: true, ...data }, 200, cors)
       }

@@ -433,8 +433,8 @@ export async function captureIncrementalWordDeltaV4(
     ? db.wordRecords.where('id').aboveOrEqual(wordCache.maxWordId)
     : db.wordRecords.toCollection()
   const [mappedWordWindow, rawWordWindow] = await Promise.all([
-    wordWindowCollection.toArray(),
-    wordWindowCollection.raw().toArray(),
+    wordWindowCollection.clone().toArray(),
+    wordWindowCollection.clone().raw().toArray(),
   ])
   mappedWordWindow.sort((a, b) => Number(a.id ?? 0) - Number(b.id ?? 0))
   rawWordWindow.sort((a, b) => Number((a as { id?: number }).id ?? 0) - Number((b as { id?: number }).id ?? 0))

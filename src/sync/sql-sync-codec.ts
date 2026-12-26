@@ -76,7 +76,7 @@ type DexieExportShape = {
 }
 
 const CHUNK_ROW_SIZE = 400
-const MAX_CHUNK_COMPRESSED_BYTES = 200 * 1024
+const MAX_CHUNK_COMPRESSED_BYTES = 120 * 1024
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)

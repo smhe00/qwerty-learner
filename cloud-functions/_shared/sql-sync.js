@@ -333,8 +333,8 @@ export function createSqlSyncService(pgClient) {
       const sinceSeq = Number.isSafeInteger(options.sinceSeq) && options.sinceSeq >= 0 ? options.sinceSeq : 0
       const chunkOffset = Number.isSafeInteger(options.chunkOffset) && options.chunkOffset >= 0 ? options.chunkOffset : 0
       const reviewOffset = Number.isSafeInteger(options.reviewOffset) && options.reviewOffset >= 0 ? options.reviewOffset : 0
-      const chunkLimit = Math.max(1, Math.min(50, Number(options.chunkLimit) || 30))
-      const reviewLimit = Math.max(1, Math.min(500, Number(options.reviewLimit) || 400))
+      const chunkLimit = Math.max(1, Math.min(10, Number(options.chunkLimit) || 6))
+      const reviewLimit = Math.max(1, Math.min(250, Number(options.reviewLimit) || 200))
 
       // Prefer single-round-trip v2 RPC (decodes bytea payload_bin directly to compact Base64).
       // Gracefully fall back to v1 3-query path if database has not run the v2 upgrade script yet.

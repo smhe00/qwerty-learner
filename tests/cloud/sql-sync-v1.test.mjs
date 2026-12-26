@@ -293,7 +293,7 @@ async function bundleTs(entry) {
     target: 'node20',
     format: 'esm',
     write: false,
-    define: { REACT_APP_DEPLOY_ENV: '"production"' },
+    define: { REACT_APP_DEPLOY_ENV: '"production"', 'import.meta.env': '{}' },
   })
   return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
 }
@@ -1079,4 +1079,173 @@ test('incremental wordRecords cache produces bit-for-bit identical V4 fingerprin
   assert.equal(fullCaptureCalls, 2, 'Compaction must yield to full capture() + replaceAll repack')
   const metaAfter = (await call('/sync/sql/meta', { token })).data
   assert.ok(metaAfter.chunkCount <= 5)
+})
+
+test('SQL pull caps oversized server page requests and adaptively splits truncated dense pages', async () => {
+  const pg = createMockPgClient()
+  const call = async (path, { method = 'GET', token, body } = {}) => {
+    const headers = { Accept: 'application/json' }
+    if (token) headers.Authorization = 'Bearer ' + token
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    const req = new Request('https://t.smhe.cn/api' + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    const res = await onRequest({ request: req, env: { branch: 'etest' }, clientIp: '203.0.113.23', pgClient: pg })
+    const data = await res.json()
+    return { status: res.status, data }
+  }
+  const reg = await call('/auth/register', {
+    method: 'POST',
+    body: { username: 'sql_pull_adapt_1', password: 'pull-adapt-password', deviceId: 'dev-adapt' },
+  })
+  assert.equal(reg.status, 201)
+  const { token, user: { userId } } = reg.data
+
+  const codec = await bundleTs('src/sync/sql-sync-codec.ts')
+  const pullApi = await bundleTs('src/sync/sql-sync-api.ts')
+
+  // Seed 26 chunks (2 tiny aux chunks + 24 dense ~70KB wordRecords chunks) and 520 reviewWordStates
+  const auxChunks = [
+    await codec.compressSqlChunk('achievementEvents', [{ eventId: 'ev-1', occurredAt: 1 }]),
+    await codec.compressSqlChunk('chapterRecords', [{ id: 1, chapterRecordId: 'ch-1', dict: 'cet4', chapter: 0, timeStamp: 1 }]),
+  ]
+  const denseChunks = []
+  for (let i = 0; i < 24; i++) {
+    const rows = Array.from({ length: 40 }, (_, r) => ({
+      id: i * 40 + r + 1,
+      attemptId: `44444444-4444-4444-8444-${String(i * 40 + r + 1).padStart(12, '0')}`,
+      word: `w-${i}-${r}`,
+      dict: 'cet4',
+      chapter: i,
+      timeStamp: 1800000000 + i * 40 + r,
+      timing: Array.from({ length: 120 }, (_, k) => ((i * 31 + r * 17 + k * 13) % 250) + 50),
+      wrongCount: 0,
+      mistakes: {},
+    }))
+    denseChunks.push(await codec.compressSqlChunk('wordRecords', rows))
+  }
+  const allSeedChunks = [...auxChunks, ...denseChunks]
+  const allSeedReviews = Array.from({ length: 520 }, (_, i) => ({
+    dict: 'cet4',
+    word: `rev-${String(i).padStart(4, '0')}`,
+    nextReviewAt: 1800100000 + i,
+    lastReviewedAt: 1800000000 + i,
+    reviewCount: 2,
+    payload: { id: i + 1, dict: 'cet4', word: `rev-${String(i).padStart(4, '0')}`, reviewCount: 2, nextReviewAt: 1800100000 + i, lastReviewedAt: 1800000000 + i },
+  }))
+
+  const reqId = 'adapt-seed-0001'
+  for (let i = 0; i < allSeedChunks.length; i += 10) {
+    const st = await call('/sync/sql/stage', { method: 'POST', token, body: { requestId: reqId, chunks: allSeedChunks.slice(i, i + 10) } })
+    assert.equal(st.status, 200)
+  }
+  for (let i = 0; i < allSeedReviews.length; i += 200) {
+    const st = await call('/sync/sql/stage', { method: 'POST', token, body: { requestId: reqId, reviewStates: allSeedReviews.slice(i, i + 200) } })
+    assert.equal(st.status, 200)
+  }
+  const commit = await call('/sync/sql/commit', {
+    method: 'POST',
+    token,
+    body: {
+      requestId: reqId,
+      baseRevision: 0,
+      logicalFingerprint: 'd'.repeat(64),
+      navigation: { currentDict: 'cet4', currentChapter: 0 },
+      settings: { version: 1, values: {} },
+      learnRuntime: { dailySessions: {} },
+      databaseMeta: { formatName: 'dexie', formatVersion: 1, databaseName: 'RecordDB', databaseVersion: 6, tables: [], tableMeta: {} },
+      wordRecordCount: 960,
+      inlineChunks: [],
+      reviewStates: [],
+      replaceAll: true,
+    },
+  })
+  assert.equal(commit.status, 200)
+
+  // 1. Server caps legacy stale clients asking for chunkLimit=50&reviewLimit=400 to safe bounds (<=10 chunks, <=250 reviews)
+  const capped = await call('/sync/sql/pull?sinceSeq=0&chunkOffset=0&reviewOffset=0&chunkLimit=50&reviewLimit=400', { token })
+  assert.equal(capped.status, 200)
+  assert.equal(capped.data.chunks.length, 10)
+  assert.equal(capped.data.hasMoreChunks, true)
+  assert.equal(capped.data.nextChunkOffset, 10)
+  assert.equal(capped.data.reviewStates.length, 250)
+  assert.equal(capped.data.hasMoreReviews, true)
+  assert.equal(capped.data.nextReviewOffset, 250)
+
+  // 2. Client pullAllSqlSyncDelta recovers seamlessly even if EdgeOne truncates HTTP 200 responses
+  //    whenever chunkLimit > 2 (simulating the ~1.85 MB stream cutoff on dense compacted chunks!)
+  const origFetch = globalThis.fetch
+  const origDeploy = globalThis.REACT_APP_DEPLOY_ENV
+  let simulatedTruncations = 0
+  let maxObservedChunkLimit = 0
+  globalThis.REACT_APP_DEPLOY_ENV = 'production'
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(String(url), 'https://q.smhe.cn')
+    const cLim = Number(parsed.searchParams.get('chunkLimit') || 0)
+    const cOff = Number(parsed.searchParams.get('chunkOffset') || 0)
+    if (cOff < 1_000_000 && cLim > maxObservedChunkLimit) maxObservedChunkLimit = cLim
+    if (cOff >= 4 && cOff < 1_000_000 && cLim > 2) {
+      simulatedTruncations++
+      // Simulate EdgeOne mid-JSON truncation with HTTP 200
+      return new Response('{"ok":true,"chunks":[{"tableName":"wordRecords","pay', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    const r = await call(parsed.pathname.replace(/^\/api/, '') + parsed.search, {
+      method: init?.method || 'GET',
+      token,
+    })
+    return new Response(JSON.stringify(r.data), {
+      status: r.status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+  try {
+    const pulled = await pullApi.pullAllSqlSyncDelta(token, 0)
+    assert.equal(pulled.hasData, true)
+    assert.equal(pulled.revision, 1)
+    assert.equal(pulled.chunks.length, allSeedChunks.length, 'Adaptive parallel pull + half-split must recover every chunk')
+    assert.equal(pulled.reviewStates.length, allSeedReviews.length, 'Adaptive parallel pull must recover every review state')
+    assert.ok(simulatedTruncations > 0, 'Test must exercise recursive half-splitting on truncated responses')
+    assert.ok(maxObservedChunkLimit <= 8, `Expected bounded client chunkLimit <= 8, saw ${maxObservedChunkLimit}`)
+    const pulledChunkIds = new Set(pulled.chunks.map(c => `${c.tableName}:${c.chunkId}`))
+    assert.equal(pulledChunkIds.size, allSeedChunks.length, 'No duplicate or missing chunks after adaptive split')
+    const pulledReviewKeys = new Set(pulled.reviewStates.map(r => `${r.dict}:${r.word}`))
+    assert.equal(pulledReviewKeys.size, allSeedReviews.length, 'No duplicate or missing reviews after parallel pull')
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.REACT_APP_DEPLOY_ENV = origDeploy
+  }
+
+  // 3. Revision advance mid-pull fails fast with 409 stale_pull_revision (no inconsistent assembly)
+  let reqCount = 0
+  globalThis.REACT_APP_DEPLOY_ENV = 'production'
+  globalThis.fetch = async (url, init) => {
+    reqCount++
+    const parsed = new URL(String(url), 'https://q.smhe.cn')
+    if (reqCount >= 2) {
+      const head = pg.tables.accounts.get(userId)
+      head.revision = 2
+    }
+    const r = await call(parsed.pathname.replace(/^\/api/, '') + parsed.search, {
+      method: init?.method || 'GET',
+      token,
+    })
+    return new Response(JSON.stringify(r.data), {
+      status: r.status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+  try {
+    await assert.rejects(
+      () => pullApi.pullAllSqlSyncDelta(token, 0),
+      err => err && err.status === 409 && err.code === 'stale_pull_revision',
+    )
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.REACT_APP_DEPLOY_ENV = origDeploy
+  }
 })
