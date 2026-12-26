@@ -156,7 +156,7 @@ export function createSqlSyncService(pgClient) {
           chunkCount = await pgClient.count('qwerty_sync_chunks', {
             select: 'chunk_id',
             owner_id: `eq.${ownerId}`,
-            limit: '1',
+            limit: '500',
           })
         } catch {
           chunkCount = null

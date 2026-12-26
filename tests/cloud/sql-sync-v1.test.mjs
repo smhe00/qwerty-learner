@@ -701,8 +701,12 @@ test('edgeone-pg-kv enforces atomic onlyIfNew via PostgreSQL INSERT and pg-clien
   const seen = []
   const fakeFetch = async (url, init) => {
     seen.push({ url, method: init.method, headers: init.headers, body: init.body })
-    if (init.method === 'HEAD') {
-      return new Response(null, { status: 200, headers: { 'content-range': '0-0/202' } })
+    if (init.method === 'GET' && init.headers.Prefer === 'count=exact') {
+      if (url.includes('owner_id=eq.u2')) {
+        // Simulate gateway stripping Content-Range header: fallback to data.length
+        return new Response(JSON.stringify([{ chunk_id: 'a' }, { chunk_id: 'b' }, { chunk_id: 'c' }]), { status: 200 })
+      }
+      return new Response(JSON.stringify([{ chunk_id: 'a' }]), { status: 200, headers: { 'content-range': '0-0/202' } })
     }
     if (init.method === 'POST' && init.headers.Prefer === 'return=minimal') {
       if (seen.filter(s => s.method === 'POST').length > 1) {
@@ -713,13 +717,15 @@ test('edgeone-pg-kv enforces atomic onlyIfNew via PostgreSQL INSERT and pg-clien
     return new Response('[]', { status: 200 })
   }
   const realClient = createEdgeOnePgClient({ url: 'https://pg.example', secretKey: 'secret-k', fetchImpl: fakeFetch })
-  const cnt = await realClient.count('qwerty_sync_chunks', { select: 'chunk_id', owner_id: 'eq.u1', limit: '1' })
+  const cnt = await realClient.count('qwerty_sync_chunks', { select: 'chunk_id', owner_id: 'eq.u1', limit: '500' })
   assert.equal(cnt, 202)
-  assert.equal(seen[0].method, 'HEAD')
+  assert.equal(seen[0].method, 'GET')
   assert.equal(seen[0].headers.Prefer, 'count=exact')
+  const cntFallback = await realClient.count('qwerty_sync_chunks', { select: 'chunk_id', owner_id: 'eq.u2', limit: '500' })
+  assert.equal(cntFallback, 3)
 
   await realClient.insert('qwerty_kv', [{ key: 'k1', kind: 'json', json_val: { a: 1 } }])
-  assert.equal(seen[1].headers.Prefer, 'return=minimal')
+  assert.equal(seen[2].headers.Prefer, 'return=minimal')
   await assert.rejects(
     () => realClient.insert('qwerty_kv', [{ key: 'k1', kind: 'json', json_val: { a: 2 } }]),
     err => err.status === 409 && err.code === '23505',

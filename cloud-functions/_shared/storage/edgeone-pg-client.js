@@ -123,7 +123,7 @@ export function createEdgeOnePgClient({
       for (const [k, v] of Object.entries(params)) {
         if (v !== undefined && v !== null) query.append(k, String(v))
       }
-      const { headers } = await request('HEAD', `/rest/v1/${encodeURIComponent(table)}`, {
+      const { data, headers } = await request('GET', `/rest/v1/${encodeURIComponent(table)}`, {
         query,
         prefer: 'count=exact',
         retryable,
@@ -131,7 +131,8 @@ export function createEdgeOnePgClient({
       })
       const contentRange = headers?.get?.('content-range') || ''
       const match = /\/(\d+)$/.exec(contentRange)
-      return match ? Number(match[1]) : null
+      if (match) return Number(match[1])
+      return Array.isArray(data) ? data.length : null
     },
 
     insert(table, rows, { returning = 'minimal', retryable = false } = {}) {
