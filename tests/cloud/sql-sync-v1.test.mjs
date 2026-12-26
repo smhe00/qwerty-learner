@@ -305,11 +305,13 @@ function makeSnapshot(accountId, wordRows, reviewRows, chapter = 0) {
   }
 }
 
-test('PostgreSQL backend activates ONLY for exact branch=etest with MY_PG_URL and MY_PG_SECRET_KEY', () => {
-  assert.equal(isPostgresBackendActive({ branch: 'master', MY_PG_URL: 'https://pg.test', MY_PG_SECRET_KEY: 'sk_1' }), false)
+test('PostgreSQL backend activates ONLY for authorized branch (etest/master) with MY_PG_URL and MY_PG_SECRET_KEY', () => {
   assert.equal(isPostgresBackendActive({ branch: '', MY_PG_URL: 'https://pg.test', MY_PG_SECRET_KEY: 'sk_1' }), false)
+  assert.equal(isPostgresBackendActive({ branch: 'preview', MY_PG_URL: 'https://pg.test', MY_PG_SECRET_KEY: 'sk_1' }), false)
   assert.equal(isPostgresBackendActive({ branch: 'etest', MY_PG_URL: 'https://pg.test' }), false)
+  assert.equal(isPostgresBackendActive({ branch: 'master', MY_PG_URL: 'https://pg.test' }), false)
   assert.equal(isPostgresBackendActive({ branch: 'etest', MY_PG_URL: 'https://pg.test', MY_PG_SECRET_KEY: 'sk_1' }), true)
+  assert.equal(isPostgresBackendActive({ branch: 'master', MY_PG_URL: 'https://pg.test', MY_PG_SECRET_KEY: 'sk_1' }), true)
 })
 
 test('createEdgeOnePgClient normalizes /rest/v1 URL and sends apikey + Bearer secret headers', async () => {

@@ -115,22 +115,7 @@ async function sqlRequest<T>(
   return data as T
 }
 
-let cachedSupport: boolean | null = null
-
-export async function supportsSqlSyncV1(forceRefresh = false): Promise<boolean> {
-  if (!forceRefresh && cachedSupport !== null) return cachedSupport
-  if (import.meta.env.VITE_QWERTY_SYNC_DISABLED === 'true' || REACT_APP_DEPLOY_ENV === 'pages') {
-    cachedSupport = false
-    return false
-  }
-  try {
-    const health = await sqlRequest<{ ok?: boolean; capabilities?: string[] }>('/api/health', { timeoutMs: 10000 })
-    cachedSupport = Boolean(health?.ok && Array.isArray(health.capabilities) && health.capabilities.includes('sql-sync-v1'))
-  } catch {
-    cachedSupport = false
-  }
-  return cachedSupport
-}
+export { supportsSqlSyncV1 } from './sql-sync-capability'
 
 export function getSqlSyncMeta(token: string): Promise<{ ok: true } & SqlSyncMeta> {
   return sqlRequest<{ ok: true } & SqlSyncMeta>('/api/sync/sql/meta', { token })

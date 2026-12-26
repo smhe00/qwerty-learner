@@ -9,10 +9,10 @@ const RETRYABLE_HTTP = new Set([502, 503, 504])
 
 export function isPostgresBackendActive(env) {
   if (!env || typeof env !== 'object') return false
-  // Owner deployment policy: only exact server branch=etest activates
-  // the PostgreSQL staging pilot until production qualification is approved.
+  // Owner deployment policy: activate bound MY_PG on authorized EdgeOne
+  // staging (etest) and production (master) deployments when credentials are bound.
   return (
-    env.branch === 'etest' &&
+    (env.branch === 'etest' || env.branch === 'master') &&
     typeof env.MY_PG_URL === 'string' &&
     env.MY_PG_URL.trim().length > 0 &&
     typeof env.MY_PG_SECRET_KEY === 'string' &&

@@ -541,7 +541,7 @@ async function start(): Promise<void> {
       // Only an S1-owned account on an approved cloud origin, never Pages.
       // Background scans recover crashes after the WordRecord commit without
       // modifying any snapshot. The browser adapter rechecks ownership.
-      const sqlSyncActive = await import('./sync/sql-sync-api').then((m) => m.supportsSqlSyncV1()).catch(() => false)
+      const sqlSyncActive = await import('./sync/sql-sync-capability').then((m) => m.supportsSqlSyncV1()).catch(() => false)
       if (sqlSyncActive && boot.registry.active.kind === 'account' && learningEventSyncEnabled()) {
         void import('./sync/sql-background-sync')
           .then(({ installBackgroundSqlSyncListeners }) => installBackgroundSqlSyncListeners())
