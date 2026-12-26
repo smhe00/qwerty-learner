@@ -911,3 +911,172 @@ test('SQL storageSummary counts SQL tables cleanly and idle deletion invokes SQL
   assert.equal(runRes.results[0]?.action, 'deleted')
   assert.deepEqual(erased, [uid])
 })
+
+test('incremental wordRecords cache produces bit-for-bit identical V4 fingerprint, skips full capture() on Block push, and yields to compaction', async () => {
+  const pg = createMockPgClient()
+  const v4 = await bundleTs('src/sync/workspace-v4.ts')
+  const execMod = await bundleTs('src/sync/sql-sync-executor.ts')
+  const cacheMod = await bundleTs('src/sync/sql-word-cache.ts')
+  const codec = await bundleTs('src/sync/sql-sync-codec.ts')
+
+  const call = async (path, { method = 'GET', token, body } = {}) => {
+    const headers = { Accept: 'application/json' }
+    if (token) headers.Authorization = 'Bearer ' + token
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    const req = new Request('https://t.smhe.cn/api' + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    const res = await onRequest({ request: req, env: { branch: 'etest' }, clientIp: '203.0.113.22', pgClient: pg })
+    const data = await res.json()
+    return { status: res.status, data }
+  }
+
+  const reg = await call('/auth/register', {
+    method: 'POST',
+    body: { username: 'sql_inc_fast', password: 'StrongPassword123!', deviceId: 'dev-fast' },
+  })
+  assert.equal(reg.status, 201)
+  const token = reg.data.token
+  const accountId = reg.data.user.userId
+
+  const words1 = Array.from({ length: 500 }, (_, i) => ({
+    id: i + 1,
+    attemptId: `22222222-2222-4222-8222-${String(i + 1).padStart(12, '0')}`,
+    word: 'word-' + (i % 60),
+    dict: 'cet4',
+    chapter: Math.floor(i / 20),
+    timeStamp: 1800000000 + i,
+    timing: [110, 95, 130],
+    wrongCount: i % 5 === 0 ? 1 : 0,
+    mistakes: i % 5 === 0 ? { 0: ['x'] } : {},
+  }))
+  const reviews1 = Array.from({ length: 20 }, (_, i) => ({
+    id: i + 1,
+    dict: 'cet4',
+    word: 'word-' + i,
+    nextReviewAt: 1800100000 + i * 60,
+    lastReviewedAt: 1800000000 + i,
+    reviewCount: 2,
+    stability: 4.5,
+    difficulty: 5.1,
+  }))
+  let localSnap = makeSnapshot(accountId, words1, reviews1, 4)
+  let savedSqlState = null
+  let savedV2Baseline = null
+  let savedWordCache = null
+  let fullCaptureCalls = 0
+  let incCaptureCalls = 0
+
+  const makePort = (newWordsRef) => ({
+    accountId,
+    registryGeneration: 1,
+    assertQuiescentOwner: async () => {},
+    flush: async () => {},
+    capture: async () => {
+      fullCaptureCalls++
+      return structuredClone(localSnap)
+    },
+    readState: async () => structuredClone(savedSqlState),
+    saveState: async s => { savedSqlState = { ...structuredClone(s), version: 1, syncedAt: new Date().toISOString() } },
+    readWordCache: async () => structuredClone(savedWordCache),
+    saveWordCache: async c => { savedWordCache = structuredClone(c) },
+    captureIncremental: async wordCache => {
+      incCaptureCalls++
+      const partial = structuredClone(localSnap)
+      const wt = partial.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords')
+      wt.rows = []
+      const res = await cacheMod.assembleIncrementalFingerprint({
+        accountId,
+        partialSnapshot: partial,
+        wordCache,
+        exportedNewWordRows: structuredClone(newWordsRef()),
+        totalWordCount: localSnap.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords').rows.length,
+      })
+      if (!res) return null
+      return {
+        partialSnapshot: partial,
+        newWordRows: structuredClone(newWordsRef()),
+        totalWordCount: localSnap.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords').rows.length,
+        logicalFingerprint: res.logicalFingerprint,
+        nextWordCache: res.nextWordCache,
+      }
+    },
+    readV2Baseline: async () => structuredClone(savedV2Baseline),
+    compareAndSwapV2Baseline: async (_e, n) => { savedV2Baseline = structuredClone(n) },
+    getMeta: async () => (await call('/sync/sql/meta', { token })).data,
+    stage: async input => (await call('/sync/sql/stage', { method: 'POST', token, body: input })).data,
+    commit: async input => (await call('/sync/sql/commit', { method: 'POST', token, body: input })).data,
+    pull: async sinceSeq => (await call(`/sync/sql/pull?sinceSeq=${sinceSeq}&chunkLimit=50&reviewLimit=400`, { token })).data,
+    saveSource: async () => {},
+    journal: { pending: null, read: async () => null, stage: async () => {}, finalize: async () => {} },
+    automaticMerge: { build: async (_l, r) => r, archive: async () => {} },
+  })
+
+  // 1. Initial full push seeds savedWordCache
+  const initRes = await execMod.executeSqlSyncV1(makePort(() => []))
+  assert.equal(initRes.status, 'pushed')
+  assert.equal(fullCaptureCalls, 1)
+  assert.ok(savedWordCache && savedWordCache.wordCount === 500 && savedWordCache.maxWordId === 500)
+
+  // 2. Append 25 new words + update 3 review states + advance chapter (Block / Daily Completion)
+  const new25 = Array.from({ length: 25 }, (_, i) => ({
+    id: 501 + i,
+    attemptId: `33333333-3333-4333-8333-${String(i + 1).padStart(12, '0')}`,
+    word: 'block-word-' + i,
+    dict: 'cet4',
+    chapter: 5,
+    timeStamp: 1800050000 + i,
+    timing: [88, 92, 105],
+    wrongCount: i % 3 === 0 ? 1 : 0,
+    mistakes: i % 3 === 0 ? { 1: ['z'] } : {},
+  }))
+  const reviews2 = reviews1.map((r, idx) => idx < 3 ? { ...r, reviewCount: r.reviewCount + 1, lastReviewedAt: 1800050099 } : r)
+  localSnap = makeSnapshot(accountId, [...words1, ...new25], reviews2, 5)
+  const expectedFullFp = await v4.workspaceFingerprintV4(localSnap)
+
+  // Execute sync -> MUST use incremental fast-push (0 full capture() calls!)
+  const fastPush = await execMod.executeSqlSyncV1(makePort(() => new25))
+  assert.equal(fastPush.status, 'pushed')
+  assert.equal(fullCaptureCalls, 1, 'Incremental Block/Daily push must NOT call full capture()')
+  assert.equal(incCaptureCalls, 1)
+  assert.equal(savedSqlState.logicalFingerprint, expectedFullFp, 'Incremental fingerprint must match full V4 fingerprint bit-for-bit!')
+  assert.equal(savedWordCache.wordCount, 525)
+  assert.equal(savedWordCache.maxWordId, 525)
+
+  // 3. Verify a fresh second device pulling from SQL reassembles all 525 words with exact matching V4 fingerprint!
+  const pulled = (await call('/sync/sql/pull?sinceSeq=0&chunkLimit=50&reviewLimit=400', { token })).data
+  const reassembled = await codec.assembleWorkspaceFromSqlPull({
+    accountId,
+    logicalFingerprint: pulled.logicalFingerprint,
+    navigation: pulled.navigation,
+    settings: pulled.settings,
+    learnRuntime: pulled.learnRuntime,
+    databaseMeta: pulled.databaseMeta,
+    chunks: pulled.chunks,
+    reviewStates: pulled.reviewStates,
+    baseSnapshot: null,
+  })
+  assert.equal(await v4.workspaceFingerprintV4(reassembled), expectedFullFp)
+  const reassembledWords = reassembled.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords').rows
+  assert.equal(reassembledWords.length, 525)
+
+  // 4. When cloud chunks exceed compaction threshold, incremental push yields cleanly to full capture + atomic replaceAll compaction!
+  for (let i = 0; i < 125; i++) {
+    pg.tables.chunks.set(`${accountId}|wordRecords|frag-inc-${i}`, {
+      owner_id: accountId,
+      table_name: 'wordRecords',
+      chunk_id: `frag-inc-${i}`,
+      seq: 1,
+      record_count: 0,
+      payload_gz: '',
+      payload_sha256: '0'.repeat(64),
+    })
+  }
+  const compactRes = await execMod.executeSqlSyncV1(makePort(() => []))
+  assert.equal(compactRes.status, 'noop')
+  assert.equal(fullCaptureCalls, 2, 'Compaction must yield to full capture() + replaceAll repack')
+  const metaAfter = (await call('/sync/sql/meta', { token })).data
+  assert.ok(metaAfter.chunkCount <= 5)
+})

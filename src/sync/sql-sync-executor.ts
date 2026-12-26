@@ -15,15 +15,19 @@ import type { SqlSyncBaselineState } from './sql-sync-baseline'
 import {
   assembleWorkspaceFromSqlPull,
   buildSqlSyncIndex,
+  computeIncrementalSqlDelta,
   computeSqlSyncDelta,
 } from './sql-sync-codec'
-import type { SqlSyncChunkPayload, SqlSyncDatabaseMeta, SqlSyncReviewStatePayload } from './sql-sync-codec'
+import type { SqlSyncChunkPayload, SqlSyncDatabaseMeta, SqlSyncDelta, SqlSyncReviewStatePayload } from './sql-sync-codec'
+import { buildSqlWordRecordsCache } from './sql-word-cache'
+import type { SqlWordRecordsCache } from './sql-word-cache'
 import type { StartupSyncResult } from './startup-sync-v2'
 import type { S2ExecutionResult } from './v2-manual-executor'
 import type { SyncV2Baseline } from './v2-policy'
 import type { PullJournalPort } from './v2-pull-transaction'
 import { assertRestorableWorkspaceV4, workspaceFingerprintV4 } from './workspace-v4'
 import type { WorkspaceSnapshotV4 } from './workspace-v4'
+import type { IncrementalWordCaptureV4 } from './workspace-v4-browser'
 
 const STAGE_BATCH_MAX_BYTES = 260 * 1024
 const STAGE_BATCH_MAX_CHUNKS = 20
@@ -45,6 +49,9 @@ export type SqlSyncExecutionPort = {
   capture(): Promise<WorkspaceSnapshotV4>
   readState(): Promise<SqlSyncBaselineState | null>
   saveState(state: Omit<SqlSyncBaselineState, 'version' | 'syncedAt'>): Promise<void>
+  readWordCache?(): Promise<SqlWordRecordsCache | null>
+  saveWordCache?(cache: SqlWordRecordsCache): Promise<void>
+  captureIncremental?(wordCache: SqlWordRecordsCache): Promise<IncrementalWordCaptureV4 | null>
   readV2Baseline(): Promise<SyncV2Baseline | null>
   compareAndSwapV2Baseline(expected: SyncV2Baseline | null, next: SyncV2Baseline): Promise<void>
   getMeta(): Promise<SqlSyncMeta>
@@ -95,14 +102,13 @@ function estimatePayloadBytes(chunks: SqlSyncChunkPayload[], reviews: SqlSyncRev
   return total
 }
 
-async function uploadDeltaAndCommit(
+async function commitPreparedDelta(
   port: SqlSyncExecutionPort,
   snapshot: WorkspaceSnapshotV4,
   logicalFingerprint: string,
   baseRevision: number,
-  previousIndex: SqlSyncBaselineState['index'] | null,
+  delta: SqlSyncDelta,
 ): Promise<{ commit: SqlSyncCommitResponse; nextIndex: SqlSyncBaselineState['index'] }> {
-  const delta = await computeSqlSyncDelta(snapshot, previousIndex)
   const requestId = 'sql-' + secureRandomUuid()
   const totalBytes = estimatePayloadBytes(delta.chunks, delta.reviewStates)
   const canInline =
@@ -167,6 +173,17 @@ async function uploadDeltaAndCommit(
   return { commit, nextIndex: delta.nextIndex }
 }
 
+async function uploadDeltaAndCommit(
+  port: SqlSyncExecutionPort,
+  snapshot: WorkspaceSnapshotV4,
+  logicalFingerprint: string,
+  baseRevision: number,
+  previousIndex: SqlSyncBaselineState['index'] | null,
+): Promise<{ commit: SqlSyncCommitResponse; nextIndex: SqlSyncBaselineState['index'] }> {
+  const delta = await computeSqlSyncDelta(snapshot, previousIndex)
+  return commitPreparedDelta(port, snapshot, logicalFingerprint, baseRevision, delta)
+}
+
 async function pullRemoteSnapshot(
   port: SqlSyncExecutionPort,
   baseSnapshot: WorkspaceSnapshotV4 | null,
@@ -214,6 +231,18 @@ async function pullRemoteSnapshot(
   }
 }
 
+async function saveWordCacheBestEffort(
+  port: SqlSyncExecutionPort,
+  cache: SqlWordRecordsCache | null,
+): Promise<void> {
+  if (!cache || !port.saveWordCache) return
+  try {
+    await port.saveWordCache(cache)
+  } catch {
+    // Word cache is purely a local performance accelerator; never fail a completed sync.
+  }
+}
+
 async function persistBothBaselines(
   port: SqlSyncExecutionPort,
   oldV2: SyncV2Baseline | null,
@@ -223,6 +252,7 @@ async function persistBothBaselines(
     logicalFingerprint: string
     navigation: { currentDict: string; currentChapter: number }
     index: SqlSyncBaselineState['index']
+    wordCache?: SqlWordRecordsCache | null
   },
 ): Promise<void> {
   await port.saveState({
@@ -233,6 +263,13 @@ async function persistBothBaselines(
     navigation: structuredClone(next.navigation),
     index: next.index,
   })
+  if (next.wordCache) {
+    await saveWordCacheBestEffort(port, {
+      ...next.wordCache,
+      revision: next.revision,
+      logicalFingerprint: next.logicalFingerprint,
+    })
+  }
   try {
     await port.compareAndSwapV2Baseline(oldV2, {
       accountId: port.accountId,
@@ -258,10 +295,11 @@ export async function executeSqlSyncV1(
   await port.flush()
 
   // Read lightweight baselines + cloud meta BEFORE capturing full IndexedDB (20,000+ rows).
-  const [sqlState, v2Baseline, remote] = await Promise.all([
+  const [sqlState, v2Baseline, remote, wordCache] = await Promise.all([
     port.readState(),
     port.readV2Baseline(),
     port.getMeta(),
+    port.readWordCache ? port.readWordCache().catch(() => null) : Promise.resolve(null),
   ])
 
   // If V2 baseline was cleared (e.g. by portable local V4 backup import), treat sqlState as invalidated too
@@ -285,6 +323,61 @@ export async function executeSqlSyncV1(
     return { status: 'upload-deferred', revision: remote.revision }
   }
 
+  // Incremental fast-push path (Block sync, Daily Completion, manual sync):
+  // When cloud is still at our last synced revision and does not need compaction,
+  // read ONLY newly appended wordRecords (id > maxWordId) + 5 small tables (~50-150 ms)
+  // instead of exporting and sorting 20,000+ historical wordRecords.
+  if (
+    remote.hasData &&
+    activeState !== null &&
+    v2Baseline !== null &&
+    remote.revision === activeState.revision &&
+    remote.logicalFingerprint === activeState.logicalFingerprint &&
+    !shouldCompactSqlChunks(remote) &&
+    wordCache !== null &&
+    wordCache.revision === remote.revision &&
+    wordCache.logicalFingerprint === remote.logicalFingerprint &&
+    port.captureIncremental
+  ) {
+    const inc = await port.captureIncremental(wordCache).catch(() => null)
+    if (inc) {
+      if (inc.logicalFingerprint === remote.logicalFingerprint) {
+        return { status: 'noop', revision: remote.revision }
+      }
+      const incDelta = await computeIncrementalSqlDelta({
+        partialSnapshot: inc.partialSnapshot,
+        newWordRows: inc.newWordRows,
+        previousIndex: activeState.index,
+        totalWordCount: inc.totalWordCount,
+      })
+      if (incDelta) {
+        try {
+          const { commit, nextIndex } = await commitPreparedDelta(
+            port,
+            inc.partialSnapshot,
+            inc.logicalFingerprint,
+            remote.revision,
+            incDelta,
+          )
+          await persistBothBaselines(port, v2Baseline, {
+            revision: commit.revision,
+            seq: commit.seq,
+            logicalFingerprint: inc.logicalFingerprint,
+            navigation: inc.partialSnapshot.workspaceData.navigation,
+            index: nextIndex,
+            wordCache: inc.nextWordCache,
+          })
+          return { status: 'pushed', revision: commit.revision }
+        } catch (error) {
+          if (!(error instanceof SyncApiError && error.status === 409 && error.code === 'stale_revision')) {
+            throw error
+          }
+          // Concurrent commit from another device -> fall through cleanly to full capture & lossless merge
+        }
+      }
+    }
+  }
+
   const local = await port.capture()
   assertRestorableWorkspaceV4(local)
   if (local.metadata.source.kind !== 'account' || local.metadata.source.accountId !== port.accountId) {
@@ -305,6 +398,12 @@ export async function executeSqlSyncV1(
           logicalFingerprint: localFingerprint,
           navigation: local.workspaceData.navigation,
           index: nextIndex,
+          wordCache: buildSqlWordRecordsCache({
+            accountId: port.accountId,
+            revision: commit.revision,
+            logicalFingerprint: localFingerprint,
+            snapshot: local,
+          }),
         })
         return { status: 'noop', revision: commit.revision }
       } catch {
@@ -320,7 +419,23 @@ export async function executeSqlSyncV1(
         logicalFingerprint: localFingerprint,
         navigation: local.workspaceData.navigation,
         index: idx,
+        wordCache: buildSqlWordRecordsCache({
+          accountId: port.accountId,
+          revision: remote.revision,
+          logicalFingerprint: localFingerprint,
+          snapshot: local,
+        }),
       })
+    } else if (!wordCache || wordCache.revision !== remote.revision || wordCache.logicalFingerprint !== localFingerprint) {
+      await saveWordCacheBestEffort(
+        port,
+        buildSqlWordRecordsCache({
+          accountId: port.accountId,
+          revision: remote.revision,
+          logicalFingerprint: localFingerprint,
+          snapshot: local,
+        }),
+      )
     }
     return { status: 'noop', revision: remote.revision }
   }
@@ -334,6 +449,12 @@ export async function executeSqlSyncV1(
       logicalFingerprint: localFingerprint,
       navigation: local.workspaceData.navigation,
       index: nextIndex,
+      wordCache: buildSqlWordRecordsCache({
+        accountId: port.accountId,
+        revision: commit.revision,
+        logicalFingerprint: localFingerprint,
+        snapshot: local,
+      }),
     })
     return { status: 'pushed', revision: commit.revision }
   }
@@ -379,6 +500,15 @@ export async function executeSqlSyncV1(
       navigation: structuredClone(target.workspaceData.navigation),
       index: targetIndex,
     })
+    await saveWordCacheBestEffort(
+      port,
+      buildSqlWordRecordsCache({
+        accountId: port.accountId,
+        revision: pull.revision,
+        logicalFingerprint: pull.logicalFingerprint as string,
+        snapshot: target,
+      }),
+    )
     return { status: 'pull-reload-required', revision: pull.revision }
   }
 
@@ -400,6 +530,12 @@ export async function executeSqlSyncV1(
         logicalFingerprint: localFingerprint,
         navigation: local.workspaceData.navigation,
         index: nextIndex,
+        wordCache: buildSqlWordRecordsCache({
+          accountId: port.accountId,
+          revision: commit.revision,
+          logicalFingerprint: localFingerprint,
+          snapshot: local,
+        }),
       })
       return { status: 'pushed', revision: commit.revision }
     } catch (error) {
@@ -448,6 +584,12 @@ export async function executeSqlSyncV1(
       logicalFingerprint: mergedFingerprint,
       navigation: candidate.workspaceData.navigation,
       index: finalIndex,
+      wordCache: buildSqlWordRecordsCache({
+        accountId: port.accountId,
+        revision: finalRevision,
+        logicalFingerprint: mergedFingerprint,
+        snapshot: candidate,
+      }),
     })
     return { status: 'pushed', revision: finalRevision }
   }
@@ -469,5 +611,14 @@ export async function executeSqlSyncV1(
     navigation: structuredClone(candidate.workspaceData.navigation),
     index: finalIndex,
   })
+  await saveWordCacheBestEffort(
+    port,
+    buildSqlWordRecordsCache({
+      accountId: port.accountId,
+      revision: finalRevision,
+      logicalFingerprint: mergedFingerprint,
+      snapshot: candidate,
+    }),
+  )
   return { status: 'pull-reload-required', revision: finalRevision, automaticMerge: true }
 }

@@ -14,7 +14,7 @@ import type { S2ExecutionResult } from './v2-manual-executor'
 import type { SyncV2ExecutionPort } from './v2-manual-executor'
 import { syncV2PullJournalPort } from './v2-pull-journal'
 import { assertWorkspaceMigrationWitness } from './workspace-storage-witness'
-import { captureWorkingWorkspaceV4 } from './workspace-v4-browser'
+import { captureIncrementalWordDeltaV4, captureWorkingWorkspaceV4 } from './workspace-v4-browser'
 import { saveWorkspaceToVault, workspaceRegistryPort } from './workspace-vault'
 import type { GuardedWorkspaceBoot } from './workspace-bootstrap'
 import { flushReviewRecordWrites } from '@/utils/db/review-record-writer'
@@ -55,10 +55,16 @@ export async function executePreMountManualSyncV2(
   const identity = { kind: 'account' as const, accountId }
   const { supportsSqlSyncV1 } = await import('./sql-sync-api')
   if (await supportsSqlSyncV1()) {
-    const [{ commitSqlSync, getSqlSyncMeta, pullAllSqlSyncDelta, stageSqlSyncBatch }, { loadSqlSyncState, saveSqlSyncState }, { executeSqlSyncV1 }] =
+    const [
+      { commitSqlSync, getSqlSyncMeta, pullAllSqlSyncDelta, stageSqlSyncBatch },
+      { loadSqlSyncState, saveSqlSyncState },
+      { loadSqlWordRecordsCache, saveSqlWordRecordsCache },
+      { executeSqlSyncV1 },
+    ] =
       await Promise.all([
         import('./sql-sync-api'),
         import('./sql-sync-baseline'),
+        import('./sql-word-cache'),
         import('./sql-sync-executor'),
       ])
     const sqlOutcome = await executeSqlSyncV1({
@@ -69,6 +75,9 @@ export async function executePreMountManualSyncV2(
       capture: () => captureWorkingWorkspaceV4(identity, 'sync'),
       readState: () => loadSqlSyncState(accountId),
       saveState: state => saveSqlSyncState(state),
+      readWordCache: () => loadSqlWordRecordsCache(accountId),
+      saveWordCache: cache => saveSqlWordRecordsCache(cache),
+      captureIncremental: wordCache => captureIncrementalWordDeltaV4(identity, wordCache),
       readV2Baseline: () => loadSyncV2Baseline(accountId),
       compareAndSwapV2Baseline: (expected, next) => compareAndSwapSyncV2Baseline(accountId, expected, next),
       getMeta: () => getSqlSyncMeta(auth.token),

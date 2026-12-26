@@ -361,6 +361,125 @@ export async function computeSqlSyncDelta(
   }
 }
 
+/**
+ * Fast incremental delta builder used when wordRecords is strictly append-only
+ * and the historical wordRecords cache was verified. Never iterates or re-hashes
+ * the 20,000+ historical wordRecords; returns null if any of the 5 small tables
+ * deleted a row (signaling caller to fall back to full capture + replaceAll).
+ */
+export async function computeIncrementalSqlDelta(input: {
+  partialSnapshot: WorkspaceSnapshotV4
+  newWordRows: Array<Record<string, unknown>>
+  previousIndex: SqlSyncLocalIndex
+  totalWordCount: number
+}): Promise<SqlSyncDelta | null> {
+  const db = getExportShape(input.partialSnapshot)
+  const wordKeys: Record<string, string> = Object.assign(Object.create(null), input.previousIndex.wordKeys)
+  const auxHashes: SqlSyncLocalIndex['auxHashes'] = {
+    chapterRecords: Object.create(null),
+    reviewRecords: Object.create(null),
+    achievementEvents: Object.create(null),
+    achievementStates: Object.create(null),
+  }
+  const reviewHashes: Record<string, string> = Object.create(null)
+
+  const changedWords: Array<Record<string, unknown>> = []
+  for (const row of input.newWordRows) {
+    const key = stableRowKey('wordRecords', row)
+    const hash = await sha256Hex(new TextEncoder().encode(stableStringify(row)))
+    if (wordKeys[key] !== hash) {
+      wordKeys[key] = hash
+      changedWords.push(row)
+    }
+  }
+
+  for (const table of db.data.data) {
+    if (table.tableName === 'reviewWordStates') {
+      for (const row of table.rows) {
+        const dict = String(row.dict ?? '')
+        const word = String(row.word ?? '')
+        reviewHashes[reviewStateKey(dict, word)] = await sha256Hex(new TextEncoder().encode(stableStringify(row)))
+      }
+    } else if (table.tableName in auxHashes) {
+      const name = table.tableName as Exclude<SqlChunkTableName, 'wordRecords'>
+      for (const row of table.rows) {
+        const key = stableRowKey(name, row)
+        const prior = name === 'achievementEvents' && key.startsWith('e:')
+          ? input.previousIndex.auxHashes.achievementEvents?.[key]
+          : undefined
+        auxHashes[name][key] = prior ?? (await sha256Hex(new TextEncoder().encode(stableStringify(row))))
+      }
+    }
+  }
+
+  // If any row in the 5 small tables was deleted, fall back to full capture + replaceAll.
+  for (const oldKey of Object.keys(input.previousIndex.reviewHashes)) {
+    if (!(oldKey in reviewHashes)) return null
+  }
+  const auxNames: Array<Exclude<SqlChunkTableName, 'wordRecords'>> = [
+    'chapterRecords',
+    'reviewRecords',
+    'achievementEvents',
+    'achievementStates',
+  ]
+  for (const name of auxNames) {
+    const prevAux: Record<string, string> = input.previousIndex.auxHashes[name] || {}
+    for (const k of Object.keys(prevAux)) {
+      if (!(k in auxHashes[name])) return null
+    }
+  }
+
+  const chunks: SqlSyncChunkPayload[] = []
+  const reviewStates: SqlSyncReviewStatePayload[] = []
+  if (changedWords.length > 0) {
+    chunks.push(...(await packAdaptiveSqlChunks('wordRecords', changedWords)))
+  }
+
+  for (const table of db.data.data) {
+    if (table.tableName === 'reviewWordStates') {
+      for (const row of table.rows) {
+        const dict = String(row.dict ?? '')
+        const word = String(row.word ?? '')
+        const key = reviewStateKey(dict, word)
+        if (input.previousIndex.reviewHashes[key] !== reviewHashes[key]) {
+          reviewStates.push({
+            dict,
+            word,
+            nextReviewAt: Number.isSafeInteger(Number(row.nextReviewAt)) ? Number(row.nextReviewAt) : 0,
+            lastReviewedAt: Number.isSafeInteger(Number(row.lastReviewedAt)) ? Number(row.lastReviewedAt) : 0,
+            reviewCount: Number.isSafeInteger(Number(row.reviewCount)) ? Number(row.reviewCount) : 0,
+            payload: structuredClone(row),
+          })
+        }
+      }
+    } else if (
+      table.tableName === 'chapterRecords' ||
+      table.tableName === 'reviewRecords' ||
+      table.tableName === 'achievementEvents' ||
+      table.tableName === 'achievementStates'
+    ) {
+      const name = table.tableName
+      const changed: Array<Record<string, unknown>> = []
+      for (const row of table.rows) {
+        const key = stableRowKey(name, row)
+        if (input.previousIndex.auxHashes[name]?.[key] !== auxHashes[name][key]) {
+          changed.push(row)
+        }
+      }
+      chunks.push(...(await packAdaptiveSqlChunks(name, changed)))
+    }
+  }
+
+  return {
+    chunks,
+    reviewStates,
+    wordRecordCount: input.totalWordCount,
+    databaseMeta: extractDatabaseMeta(input.partialSnapshot),
+    nextIndex: { wordKeys, auxHashes, reviewHashes },
+    replaceAll: false,
+  }
+}
+
 export type SqlPullAssembledInput = {
   accountId: string
   logicalFingerprint: string

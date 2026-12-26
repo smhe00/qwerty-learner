@@ -18,6 +18,9 @@ import {
 } from './workspace-v4'
 import type { WorkspaceIdentityV4, WorkspaceSnapshotV4 } from './workspace-v4'
 import { assertV4SourceRowsMatchExport } from './v4-table-audit'
+import { assembleIncrementalFingerprint } from './sql-word-cache'
+import type { SqlWordRecordsCache } from './sql-word-cache'
+import { exportDB } from 'dexie-export-import'
 import {
   readLearningState,
   resetReviewModeInfoAfterRestore,
@@ -396,6 +399,161 @@ export async function captureWorkingWorkspaceV4(
       verifyV4RoundTripInDisposableDatabase(snapshot, sourceRows))
   }
   return snapshot
+}
+
+export type IncrementalWordCaptureV4 = {
+  partialSnapshot: WorkspaceSnapshotV4
+  newWordRows: Array<Record<string, unknown>>
+  totalWordCount: number
+  logicalFingerprint: string
+  nextWordCache: SqlWordRecordsCache
+}
+
+/**
+ * Fast append-only capture for SQL incremental push (Block sync, Daily Completion,
+ * manual sync). Reads ONLY newly appended wordRecords (id > wordCache.maxWordId)
+ * plus the 5 small tables (~10-25 ms total) and runs Dexie's exact exportDB/Typeson
+ * encoder on them. Returns null on ANY count/boundary/special-number anomaly so the
+ * caller seamlessly falls back to full captureWorkingWorkspaceV4().
+ */
+export async function captureIncrementalWordDeltaV4(
+  source: WorkspaceIdentityV4,
+  wordCache: SqlWordRecordsCache,
+): Promise<IncrementalWordCaptureV4 | null> {
+  if (source.kind !== 'account' || source.accountId !== wordCache.accountId) return null
+  await flushReviewRecordWrites()
+
+  const totalWordCount = await db.wordRecords.count()
+  if (totalWordCount < wordCache.wordCount) return null
+
+  const firstWord = wordCache.wordCount > 0 ? await db.wordRecords.orderBy('id').first() : null
+  if (wordCache.wordCount > 0 && (firstWord?.id ?? null) !== wordCache.minWordId) return null
+
+  const wordWindowCollection = wordCache.wordCount > 0
+    ? db.wordRecords.where('id').aboveOrEqual(wordCache.maxWordId)
+    : db.wordRecords.toCollection()
+  const [mappedWordWindow, rawWordWindow] = await Promise.all([
+    wordWindowCollection.toArray(),
+    wordWindowCollection.raw().toArray(),
+  ])
+  mappedWordWindow.sort((a, b) => Number(a.id ?? 0) - Number(b.id ?? 0))
+  rawWordWindow.sort((a, b) => Number((a as { id?: number }).id ?? 0) - Number((b as { id?: number }).id ?? 0))
+
+  const expectedWindowLen = wordCache.wordCount > 0
+    ? 1 + (totalWordCount - wordCache.wordCount)
+    : totalWordCount
+  if (mappedWordWindow.length !== expectedWindowLen || rawWordWindow.length !== expectedWindowLen) {
+    return null
+  }
+  if (wordCache.wordCount > 0 && mappedWordWindow[0]?.id !== wordCache.maxWordId) {
+    return null
+  }
+
+  const smallTableNames = [
+    'chapterRecords',
+    'reviewRecords',
+    'reviewWordStates',
+    'achievementEvents',
+    'achievementStates',
+  ] as const
+  const smallEntries = await Promise.all(
+    db.tables
+      .filter(table => (smallTableNames as readonly string[]).includes(table.name))
+      .map(async table => [table.name, await table.toCollection().raw().toArray()] as const),
+  )
+  const rawAuditRows = Object.fromEntries([
+    ['wordRecords', rawWordWindow],
+    ...smallEntries,
+  ]) as Parameters<typeof assertV4SourceRowsMatchExport>[1]
+  if (sourceContainsNegativeZero(rawAuditRows)) return null
+
+  // Build a thin Dexie-compatible proxy so dexie-export-import's exact exportDB + TSON
+  // encoder runs ONLY on the 5 small tables + wordWindow (never scanning old wordRecords).
+  const wordTableReal = db.table('wordRecords')
+  const wordProxy = {
+    name: wordTableReal.name,
+    schema: wordTableReal.schema,
+    count: async () => wordWindowCollection ? mappedWordWindow.length : 0,
+    limit: (n: number) => ({ toArray: async () => mappedWordWindow.slice(0, n) }),
+    where: () => ({
+      above: (k: unknown) => ({
+        limit: (n: number) => ({
+          toArray: async () => mappedWordWindow.filter(r => Number(r.id ?? 0) > Number(k)).slice(0, n),
+        }),
+      }),
+    }),
+  }
+  const proxyTables = db.tables.map(t => (t.name === 'wordRecords' ? wordProxy : t))
+  const proxyDb = {
+    name: db.name,
+    verno: db.verno,
+    tables: proxyTables,
+    table: (name: string) => (name === 'wordRecords' ? wordProxy : db.table(name)),
+  }
+
+  const databaseBlob = await exportDB(proxyDb as unknown as Dexie, { noTransaction: true })
+  const exportedDb = JSON.parse(await databaseBlob.text()) as {
+    formatName: string
+    formatVersion: number
+    data: {
+      databaseName: string
+      databaseVersion: number
+      tables: Array<{ name: string; schema: string; rowCount?: number }>
+      data: Array<{ tableName: string; inbound?: boolean; rows: Array<Record<string, unknown>>; $types?: unknown }>
+    }
+  }
+  const partialSnapshot = createWorkspaceV4(
+    {
+      database: exportedDb,
+      learnRuntime: { dailySessions: captureDailySessions(localStorage) },
+      settings: captureWorkspaceSettings(localStorage),
+      navigation: readLearningState(),
+    },
+    {
+      source,
+      createdAt: new Date().toISOString(),
+    },
+  )
+
+  try {
+    await assertV4SourceRowsMatchExport(partialSnapshot, rawAuditRows)
+  } catch {
+    return null
+  }
+
+  const exportedWordEntry = exportedDb.data.data.find(entry => entry.tableName === 'wordRecords')
+  if (!exportedWordEntry || exportedWordEntry.rows.length !== expectedWindowLen) return null
+  let exportedNewWordRows: Array<Record<string, unknown>>
+  if (wordCache.wordCount > 0) {
+    const boundaryExported = exportedWordEntry.rows[0]
+    if (!boundaryExported || boundaryExported.id !== wordCache.maxWordId) return null
+    if (stableWorkspaceJson(boundaryExported) !== wordCache.maxWordCanonical) return null
+    exportedNewWordRows = exportedWordEntry.rows.slice(1)
+  } else {
+    exportedNewWordRows = exportedWordEntry.rows
+  }
+
+  // Restore exact total wordCount in database.tables metadata so databaseMeta & fingerprint match full export
+  for (const t of exportedDb.data.tables) {
+    if (t.name === 'wordRecords') t.rowCount = totalWordCount
+  }
+
+  const assembled = await assembleIncrementalFingerprint({
+    accountId: source.accountId,
+    partialSnapshot,
+    wordCache,
+    exportedNewWordRows,
+    totalWordCount,
+  })
+  if (!assembled) return null
+
+  return {
+    partialSnapshot,
+    newWordRows: exportedNewWordRows,
+    totalWordCount,
+    logicalFingerprint: assembled.logicalFingerprint,
+    nextWordCache: assembled.nextWordCache,
+  }
 }
 
 function clearWorkspaceStorage(): void {
