@@ -27,6 +27,18 @@ const SHA256 = /^[a-f0-9]{64}$/
 type StoredPull = Omit<PendingSyncV2Pull, 'snapshot'> & { snapshotJson: string }
 type RawBaseline = SyncV2Baseline & { version: 1; syncedAt: string }
 
+/**
+ * In-realm memo for the exact freshly-parsed snapshot returned by journal.read()
+ * after full SHA-256 verification. Eliminates redundant 20,000-row re-hashing
+ * and 15 MB JSON re-serialization within the same pre-mount recovery pass
+ * without ever trusting an unverified snapshot object.
+ */
+const verifiedJournalSnapshots = new WeakMap<WorkspaceSnapshotV4, { fingerprint: string; snapshotJson: string }>()
+
+export function verifiedPullJournalFingerprint(snapshot: WorkspaceSnapshotV4): string | null {
+  return verifiedJournalSnapshots.get(snapshot)?.fingerprint ?? null
+}
+
 function req<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     r.onsuccess = () => resolve(r.result)
@@ -94,6 +106,10 @@ async function checked(record: StoredPull): Promise<PendingSyncV2Pull> {
       await workspaceFingerprintV4(snapshot) !== record.fingerprint) {
     throw new Error('S2 Pull journal snapshot integrity or immutable owner mismatch')
   }
+  verifiedJournalSnapshots.set(snapshot, {
+    fingerprint: record.fingerprint,
+    snapshotJson: record.snapshotJson,
+  })
   const registry = await workspaceRegistryPort.read()
   if (registry.generation !== record.registryGeneration ||
       registry.pending !== null ||
@@ -180,9 +196,11 @@ export const syncV2PullJournalPort: PullJournalPort = {
     // *only*. It is NOT proof that a second device shares this ancestor.
     // Complete fingerprint validation must happen before the IDB tx starts.
     assertRestorableWorkspaceV4(pending.snapshot)
+    const verified = verifiedJournalSnapshots.get(pending.snapshot)
+    const verifiedMatch = verified !== undefined && verified.fingerprint === pending.fingerprint
     if (pending.snapshot.metadata.source.kind !== 'account' ||
         pending.snapshot.metadata.source.accountId !== pending.accountId ||
-        await workspaceFingerprintV4(pending.snapshot) !== pending.fingerprint) {
+        (!verifiedMatch && await workspaceFingerprintV4(pending.snapshot) !== pending.fingerprint)) {
       throw new Error('S2 Pull ancestor snapshot cannot be pinned')
     }
     const ancestorKey = ANCESTOR_PREFIX + encodeURIComponent(pending.accountId)
@@ -190,7 +208,7 @@ export const syncV2PullJournalPort: PullJournalPort = {
       key: ancestorKey, version: 1, accountId: pending.accountId,
       revision: pending.revision, fingerprint: pending.fingerprint,
       registryGeneration: pending.registryGeneration,
-      snapshotJson: JSON.stringify(pending.snapshot),
+      snapshotJson: verifiedMatch ? verified.snapshotJson : JSON.stringify(pending.snapshot),
       storedAt: new Date().toISOString(),
     }
     const db = await openWorkspaceVault()

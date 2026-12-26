@@ -14,7 +14,6 @@ import {
   createWorkspaceV4,
   parseWorkspaceV4,
   stableWorkspaceJson,
-  workspaceFingerprintV4,
 } from './workspace-v4'
 import type { WorkspaceIdentityV4, WorkspaceSnapshotV4 } from './workspace-v4'
 import { assertV4SourceRowsMatchExport } from './v4-table-audit'
@@ -583,8 +582,11 @@ function applyWorkspaceStorage(snapshot: WorkspaceSnapshotV4): void {
 export async function restoreWorkingWorkspaceV4(
   snapshot: WorkspaceSnapshotV4,
   expectedSource: WorkspaceIdentityV4,
+  options: { skipRoundTripClone?: boolean } = {},
 ): Promise<void> {
-  const checked = parseWorkspaceV4(JSON.stringify(snapshot))
+  const checked = options.skipRoundTripClone === true
+    ? snapshot
+    : parseWorkspaceV4(JSON.stringify(snapshot))
   assertRestorableWorkspaceV4(checked)
   const actual = checked.metadata.source
   const matches = actual.kind === expectedSource.kind &&

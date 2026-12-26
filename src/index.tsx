@@ -538,7 +538,9 @@ async function start(): Promise<void> {
     requestAnimationFrame(() => finishFirstFrame())
     if (boot.mode === 'isolated') {
       const { startSessionRevocationMonitor } = await import('./sync/session-revocation')
-      stopSessionRevocationMonitor = startSessionRevocationMonitor(boot.registry)
+      stopSessionRevocationMonitor = startSessionRevocationMonitor(boot.registry, {
+        skipInitialProbe: boot.startupAuthVerified === true,
+      })
       // Only an S1-owned account on an approved cloud origin, never Pages.
       // Background scans recover crashes after the WordRecord commit without
       // modifying any snapshot. The browser adapter rechecks ownership.

@@ -36,8 +36,9 @@ export async function recoverSyncV2Pull(
   journal: PullJournalPort,
   replica: PullReplicaPort,
   observer?: (stage: SyncV2PullPhase) => void,
+  preloadedPending?: PendingSyncV2Pull | null,
 ): Promise<boolean> {
-  const pending = await journal.read()
+  const pending = preloadedPending ?? (await journal.read())
   if (!pending) return false
   // Caller must own the exclusive working DB lease, with NO app mounted.
   // Journal is the authority even if restore previously partially succeeded.

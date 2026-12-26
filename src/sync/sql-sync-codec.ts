@@ -77,6 +77,38 @@ type DexieExportShape = {
 
 const CHUNK_ROW_SIZE = 400
 const MAX_CHUNK_COMPRESSED_BYTES = 120 * 1024
+const HASH_CONCURRENCY_BATCH = 256
+const TEXT_ENCODER = new TextEncoder()
+
+async function hashRowsIntoMap(
+  rows: Array<Record<string, unknown>>,
+  target: Record<string, string>,
+  keyOf: (row: Record<string, unknown>) => string,
+  reuseOf?: (key: string) => string | undefined,
+): Promise<void> {
+  const pending: Array<{ key: string; bytes: Uint8Array }> = []
+  const flush = async () => {
+    if (pending.length === 0) return
+    const batch = pending.splice(0, pending.length)
+    const digests = await Promise.all(batch.map(item => sha256Hex(item.bytes)))
+    for (let i = 0; i < batch.length; i++) {
+      target[batch[i].key] = digests[i]
+    }
+  }
+  for (const row of rows) {
+    const key = keyOf(row)
+    const prior = reuseOf ? reuseOf(key) : undefined
+    if (prior !== undefined) {
+      target[key] = prior
+      continue
+    }
+    pending.push({ key, bytes: TEXT_ENCODER.encode(stableStringify(row)) })
+    if (pending.length >= HASH_CONCURRENCY_BATCH) {
+      await flush()
+    }
+  }
+  await flush()
+}
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -135,7 +167,7 @@ export async function compressSqlChunk(
 ): Promise<SqlSyncChunkPayload> {
   const { gzip } = await import('pako')
   const json = JSON.stringify(rows)
-  const gz = gzip(new TextEncoder().encode(json))
+  const gz = gzip(TEXT_ENCODER.encode(json))
   const payloadSha256 = await sha256Hex(gz)
   const prefix = tableName === 'wordRecords' ? 'w' : tableName.slice(0, 2)
   return {
@@ -227,28 +259,31 @@ export async function buildSqlSyncIndex(
 
   for (const table of db.data.data) {
     if (table.tableName === 'wordRecords') {
-      for (const row of table.rows) {
-        const key = stableRowKey('wordRecords', row)
-        // wordRecords with immutable attemptId are append-only; reuse prior digest
-        // to avoid re-hashing 40,000+ historical attempts on every incremental sync.
-        const prior = previousIndex && key.startsWith('a:') ? previousIndex.wordKeys[key] : undefined
-        wordKeys[key] = prior ?? (await sha256Hex(new TextEncoder().encode(stableStringify(row))))
-      }
+      // wordRecords with immutable attemptId are append-only; reuse prior digest
+      // and hash remaining rows in bounded concurrent batches to avoid 20,000+
+      // sequential SubtleCrypto awaits on initial pull/import.
+      await hashRowsIntoMap(
+        table.rows,
+        wordKeys,
+        row => stableRowKey('wordRecords', row),
+        previousIndex ? key => (key.startsWith('a:') ? previousIndex.wordKeys[key] : undefined) : undefined,
+      )
     } else if (table.tableName === 'reviewWordStates') {
-      for (const row of table.rows) {
-        const dict = String(row.dict ?? '')
-        const word = String(row.word ?? '')
-        reviewHashes[reviewStateKey(dict, word)] = await sha256Hex(new TextEncoder().encode(stableStringify(row)))
-      }
+      await hashRowsIntoMap(
+        table.rows,
+        reviewHashes,
+        row => reviewStateKey(String(row.dict ?? ''), String(row.word ?? '')),
+      )
     } else if (table.tableName in auxHashes) {
       const name = table.tableName as Exclude<SqlChunkTableName, 'wordRecords'>
-      for (const row of table.rows) {
-        const key = stableRowKey(name, row)
-        const prior = name === 'achievementEvents' && previousIndex && key.startsWith('e:')
-          ? previousIndex.auxHashes.achievementEvents?.[key]
-          : undefined
-        auxHashes[name][key] = prior ?? (await sha256Hex(new TextEncoder().encode(stableStringify(row))))
-      }
+      await hashRowsIntoMap(
+        table.rows,
+        auxHashes[name],
+        row => stableRowKey(name, row),
+        name === 'achievementEvents' && previousIndex
+          ? key => (key.startsWith('e:') ? previousIndex.auxHashes.achievementEvents?.[key] : undefined)
+          : undefined,
+      )
     }
   }
 
@@ -386,7 +421,7 @@ export async function computeIncrementalSqlDelta(input: {
   const changedWords: Array<Record<string, unknown>> = []
   for (const row of input.newWordRows) {
     const key = stableRowKey('wordRecords', row)
-    const hash = await sha256Hex(new TextEncoder().encode(stableStringify(row)))
+    const hash = await sha256Hex(TEXT_ENCODER.encode(stableStringify(row)))
     if (wordKeys[key] !== hash) {
       wordKeys[key] = hash
       changedWords.push(row)
@@ -395,20 +430,21 @@ export async function computeIncrementalSqlDelta(input: {
 
   for (const table of db.data.data) {
     if (table.tableName === 'reviewWordStates') {
-      for (const row of table.rows) {
-        const dict = String(row.dict ?? '')
-        const word = String(row.word ?? '')
-        reviewHashes[reviewStateKey(dict, word)] = await sha256Hex(new TextEncoder().encode(stableStringify(row)))
-      }
+      await hashRowsIntoMap(
+        table.rows,
+        reviewHashes,
+        row => reviewStateKey(String(row.dict ?? ''), String(row.word ?? '')),
+      )
     } else if (table.tableName in auxHashes) {
       const name = table.tableName as Exclude<SqlChunkTableName, 'wordRecords'>
-      for (const row of table.rows) {
-        const key = stableRowKey(name, row)
-        const prior = name === 'achievementEvents' && key.startsWith('e:')
-          ? input.previousIndex.auxHashes.achievementEvents?.[key]
-          : undefined
-        auxHashes[name][key] = prior ?? (await sha256Hex(new TextEncoder().encode(stableStringify(row))))
-      }
+      await hashRowsIntoMap(
+        table.rows,
+        auxHashes[name],
+        row => stableRowKey(name, row),
+        name === 'achievementEvents'
+          ? key => (key.startsWith('e:') ? input.previousIndex.auxHashes.achievementEvents?.[key] : undefined)
+          : undefined,
+      )
     }
   }
 

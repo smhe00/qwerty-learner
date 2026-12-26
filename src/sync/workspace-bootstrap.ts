@@ -44,6 +44,8 @@ export type GuardedWorkspaceBoot = {
   passiveAccountReturn?: boolean
   /** Resume the ordinary background cadence instead of a startup publication. */
   deferredStartupUpload?: boolean
+  /** True when guarded startup sync already validated this session token against the server. */
+  startupAuthVerified?: boolean
   /** Only call after all mounted writers have stopped and flushed. */
   release(): void
 }
@@ -213,7 +215,7 @@ export async function prepareGuardedWorkspaceBoot(
     if (pendingPull) {
       report(onStage, 'recovering')
       const { recoverPendingSyncV2Pull } = await import('./v2-pull-recovery')
-      await recoverPendingSyncV2Pull()
+      await recoverPendingSyncV2Pull(pendingPull)
       // Success acknowledgement is emitted only after full durable replay,
       // witness reseal and atomic baseline finalization, never at staging.
       sessionStorage.setItem('qwerty.s2.last-sync-result', '已完成云端学习数据安全恢复。')
@@ -374,7 +376,14 @@ export async function prepareGuardedWorkspaceBoot(
         ['/', '/learn', '/typing', '/mobile', '/mobile/study'].includes(window.location.pathname.replace(/\/$/, '') || '/'),
     )
     report(onStage, 'ready')
-    return { mode: 'isolated', registry, passiveAccountReturn, deferredStartupUpload: uploadDeferred, release: () => lease.release() }
+    return {
+      mode: 'isolated',
+      registry,
+      passiveAccountReturn,
+      deferredStartupUpload: uploadDeferred,
+      startupAuthVerified: fullDataSynced || uploadDeferred,
+      release: () => lease.release(),
+    }
   } catch (error) {
     lease.release()
     report(onStage, recovered ? 'restart-required' : 'blocked')

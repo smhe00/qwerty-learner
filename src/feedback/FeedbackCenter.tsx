@@ -393,7 +393,7 @@ export function Conversation({ identity, request = feedbackRequest, initialAll =
   )
 }
 
-export default function FeedbackCenter() {
+export default function FeedbackCenter({ initialOpen = false }: { initialOpen?: boolean } = {}) {
   const location = useLocation()
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
@@ -425,9 +425,11 @@ export default function FeedbackCenter() {
         finishFeedbackRecovery()
         if (location.hash) navigate({ pathname: location.pathname, search: location.search, hash: '' }, { replace: true })
       }
+    } else if (initialOpen) {
+      show()
     }
     return () => window.removeEventListener('qwerty:feedback-open', handler)
-  }, [navigate, location.hash, location.pathname, location.search])
+  }, [initialOpen, navigate, location.hash, location.pathname, location.search])
   return (
     <Dialog open={open} onClose={() => setOpen(false)} className="feedback-dialog">
       <div className="feedback-backdrop" aria-hidden="true" />

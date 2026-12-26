@@ -3,21 +3,13 @@ import InterfaceErrorBoundary from './components/InterfaceErrorBoundary'
 import { useLearnKeyboardIntent } from '@/hooks/useLearnKeyboardIntent'
 import NavigationOverlay, { AUXILIARY_PATHS, getAuxiliaryBackground } from './components/NavigationOverlay'
 import QuickSyncNotice from './components/QuickSyncNotice'
-import FeedbackCenter from './feedback/FeedbackCenter'
-import { ErrorBook } from './pages/ErrorBook'
-import { FriendLinks } from './pages/FriendLinks'
-import MobilePage from './pages/Mobile'
-import MobileLibrary from './pages/Mobile/MobileLibrary'
-import MobileSettings from './pages/Mobile/MobileSettings'
-import MobileStudyPage from './pages/Mobile/MobileStudy'
-import TypingPage from './pages/Typing'
+import { pendingFeedbackRecovery } from './feedback/recovery-link'
 import AccountTools from './sync/AccountTools'
 import { isBrowserFuzzFaultEnabled } from '@/dev/browser-fuzz-hooks'
 import { isOpenDarkModeAtom, reviewModeInfoAtom } from '@/store'
 import 'animate.css'
 import { useAtom, useAtomValue } from 'jotai'
 import React, { Suspense, lazy, useEffect, useState } from 'react'
-import 'react-app-polyfill/stable'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter, type Location, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 
@@ -40,6 +32,10 @@ const loadAnalysisPage = () => import('./pages/Analysis')
 const loadGalleryPage = () => import('./pages/Gallery-N')
 const loadLearnPage = () => import('./pages/Learn')
 const loadAchievementsPage = () => import('./pages/Achievements')
+const loadTypingPage = () => import('./pages/Typing')
+const loadMobilePage = () => import('./pages/Mobile')
+const loadMobileStudyPage = () => import('./pages/Mobile/MobileStudy')
+const loadFeedbackCenter = () => import('./feedback/FeedbackCenter')
 
 async function loadRouteWithRefresh<T>(routeKey: string, loader: () => Promise<T>): Promise<T> {
   const retryKey = `qwerty:lazy-route-reload:${routeKey}`
@@ -66,10 +62,51 @@ const AnalysisPage = lazy(() => loadRouteWithRefresh('analysis', loadAnalysisPag
 const GalleryPage = lazy(() => loadRouteWithRefresh('gallery', loadGalleryPage))
 const LearnPage = lazy(() => loadRouteWithRefresh('learn', loadLearnPage))
 const AchievementsPage = lazy(() => loadRouteWithRefresh('achievements', loadAchievementsPage))
+const TypingPage = lazy(() => loadRouteWithRefresh('typing', loadTypingPage))
+const ErrorBook = lazy(() =>
+  loadRouteWithRefresh('error-book', () => import('./pages/ErrorBook').then((m) => ({ default: m.ErrorBook }))),
+)
+const FriendLinks = lazy(() =>
+  loadRouteWithRefresh('friend-links', () => import('./pages/FriendLinks').then((m) => ({ default: m.FriendLinks }))),
+)
+const MobilePage = lazy(() => loadRouteWithRefresh('mobile', loadMobilePage))
+const MobileLibrary = lazy(() => loadRouteWithRefresh('mobile-library', () => import('./pages/Mobile/MobileLibrary')))
+const MobileSettings = lazy(() => loadRouteWithRefresh('mobile-settings', () => import('./pages/Mobile/MobileSettings')))
+const MobileStudyPage = lazy(() => loadRouteWithRefresh('mobile-study', loadMobileStudyPage))
 const CirclePage = lazy(() => loadRouteWithRefresh('circles', () => import('./pages/Circle')))
 const UserGuidePage = lazy(() => loadRouteWithRefresh('guide', () => import('./pages/UserGuide')))
 const MobileHistory = lazy(() => loadRouteWithRefresh('mobile-history', () => import('./pages/Mobile/MobileHistory')))
 const MobileData = lazy(() => loadRouteWithRefresh('mobile-data', () => import('./pages/Mobile/MobileData')))
+const FeedbackCenter = lazy(() => loadRouteWithRefresh('feedback', loadFeedbackCenter))
+
+function LazyFeedbackCenter() {
+  const location = useLocation()
+  const [activated, setActivated] = useState(() =>
+    Boolean(/^#feedback=([a-f0-9]{64})$/.test(location.hash) || pendingFeedbackRecovery()),
+  )
+  const [openOnMount, setOpenOnMount] = useState(false)
+
+  useEffect(() => {
+    if (activated) return
+    if (/^#feedback=([a-f0-9]{64})$/.test(location.hash) || pendingFeedbackRecovery()) {
+      setActivated(true)
+      return
+    }
+    const onOpen = () => {
+      setOpenOnMount(true)
+      setActivated(true)
+    }
+    window.addEventListener('qwerty:feedback-open', onOpen)
+    return () => window.removeEventListener('qwerty:feedback-open', onOpen)
+  }, [activated, location.hash])
+
+  if (!activated) return null
+  return (
+    <Suspense fallback={null}>
+      <FeedbackCenter initialOpen={openOnMount} />
+    </Suspense>
+  )
+}
 
 /** The homepage always enters Learn. Explicit /typing deep links stay Typing,
  * and /learn retains its existing durable-checkpoint recovery semantics. */
@@ -201,8 +238,13 @@ function Root() {
     // their chunks while the current deployment is known-good so a later
     // promotion cannot strand an already-open tab on an old lazy chunk URL.
     const timeout = window.setTimeout(() => {
-      void loadGalleryPage().catch(() => undefined)
-      void loadLearnPage().catch(() => undefined)
+      if (prefersTouchLayout()) {
+        void loadMobilePage().catch(() => undefined)
+        void loadMobileStudyPage().catch(() => undefined)
+      } else {
+        void loadGalleryPage().catch(() => undefined)
+        void loadLearnPage().catch(() => undefined)
+      }
     }, 1000)
 
     return () => window.clearTimeout(timeout)
@@ -263,7 +305,7 @@ function Root() {
         </Suspense>
         <AccountTools />
         <QuickSyncNotice />
-        <FeedbackCenter />
+        <LazyFeedbackCenter />
       </BrowserRouter>
     </React.StrictMode>
   )

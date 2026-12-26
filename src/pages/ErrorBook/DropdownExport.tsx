@@ -4,7 +4,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { saveAs } from 'file-saver'
 import type { FC } from 'react'
 import { useState } from 'react'
-import * as XLSX from 'xlsx'
+import type { BookType } from 'xlsx'
 
 type DropdownProps = {
   renderRecords: any
@@ -77,10 +77,11 @@ const DropdownExport: FC<DropdownProps> = ({ renderRecords }) => {
         const content = ExportData.map((item: any) => `${item.单词}: ${item.释义}`).join('\n')
         blob = new Blob([content], { type: 'text/plain' })
       } else {
+        const XLSX = await import('xlsx')
         const worksheet = XLSX.utils.json_to_sheet(ExportData)
         const workbook = XLSX.utils.book_new()
         XLSX.utils.book_append_sheet(workbook, worksheet, 'Sheet1')
-        const excelBuffer = XLSX.write(workbook, { bookType: bookType as XLSX.BookType, type: 'array' })
+        const excelBuffer = XLSX.write(workbook, { bookType: bookType as BookType, type: 'array' })
         blob = new Blob([excelBuffer], { type: 'application/octet-stream' })
       }
 

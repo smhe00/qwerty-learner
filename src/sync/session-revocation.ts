@@ -16,7 +16,7 @@ import type { Registry } from './workspace-transition'
 
 const HANDOFF_KEY = 'qwerty.s1.revoked-logout-intent.v1'
 const REVOKED_EVENT = 'qwerty:cloud-session-revoked'
-const PROBE_INTERVAL_MS = 30_000
+const PROBE_INTERVAL_MS = 240_000
 const FOCUS_THROTTLE_MS = 5_000
 
 type ConfirmedLogoutIntent = {
@@ -54,7 +54,10 @@ function addText<K extends keyof HTMLElementTagNameMap>(tag: K, text: string): H
   return node
 }
 
-export function startSessionRevocationMonitor(registry: Registry): () => void {
+export function startSessionRevocationMonitor(
+  registry: Registry,
+  options: { skipInitialProbe?: boolean } = {},
+): () => void {
   if (registry.pending || registry.active.kind !== 'account' || registry.generation < 1) return () => undefined
   const accountId = registry.active.accountId
   const currentToken = loadAuth({ preserveExpired: true })?.token
@@ -198,7 +201,11 @@ export function startSessionRevocationMonitor(registry: Registry): () => void {
   const interval = window.setInterval(() => {
     void probe(false)
   }, PROBE_INTERVAL_MS)
-  void probe(false)
+  if (options.skipInitialProbe) {
+    lastProbeAt = Date.now()
+  } else {
+    void probe(false)
+  }
   return () => {
     stop()
     modal?.remove()

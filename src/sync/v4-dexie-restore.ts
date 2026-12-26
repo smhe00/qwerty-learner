@@ -52,7 +52,7 @@ export async function decodeV4Batches(db: Dexie, database: unknown, acceptVersio
   }
 }
 
-const BATCH = 1000
+const BATCH = 2500
 
 export async function restoreDexieTables(db: Dexie, database: unknown): Promise<void> {
   const source = database as ExportData
