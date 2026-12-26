@@ -759,6 +759,23 @@ test('edgeone-pg-kv enforces atomic onlyIfNew via PostgreSQL INSERT and pg-clien
   assert.deepEqual(await kv.get('unique-k', { type: 'json' }), { v: 3 })
   await kv.set('unique-bin', new Uint8Array([1, 2, 3]), { onlyIfNew: true })
   await assert.rejects(() => kv.set('unique-bin', new Uint8Array([4, 5]), { onlyIfNew: true }), err => err.status === 409)
+
+  // Paginated list({ paginate: false, limit, cursor }) required by /api/admin/overview & /api/feedback
+  for (let i = 0; i < 12; i++) {
+    await kv.setJSON(`accounts/p-${String(i).padStart(2, '0')}/identity.json`, { i })
+  }
+  const p1 = await kv.list({ prefix: 'accounts/', paginate: false, limit: 5 })
+  assert.equal(p1.blobs.length, 5)
+  assert.equal(p1.cursor, 'pg-offset:5')
+  const p2 = await kv.list({ prefix: 'accounts/', paginate: false, limit: 5, cursor: p1.cursor })
+  assert.equal(p2.blobs.length, 5)
+  assert.equal(p2.cursor, 'pg-offset:10')
+  const p3 = await kv.list({ prefix: 'accounts/', paginate: false, limit: 5, cursor: p2.cursor })
+  assert.equal(p3.blobs.length, 2)
+  assert.equal(p3.cursor, undefined)
+  await assert.rejects(() => kv.list({ prefix: 'accounts/', paginate: false, limit: 5, cursor: 'bad-cursor' }))
+  const full = await kv.list({ prefix: 'accounts/' })
+  assert.equal(full.blobs.length, 12)
 })
 
 test('PostgreSQL keepalive endpoint & EdgeOne daily cron prevent 7-day free-tier pause and prune stale stages', async () => {
@@ -839,4 +856,58 @@ test('PostgreSQL keepalive endpoint & EdgeOne daily cron prevent 7-day free-tier
   assert.equal(bodyFail.ok, false)
   assert.equal(bodyFail.error, 'database_unavailable')
   assert.equal(JSON.stringify(bodyFail).includes('internal.example'), false)
+})
+
+test('SQL storageSummary counts SQL tables cleanly and idle deletion invokes SQL account erasure hook', async () => {
+  const { createSqlSyncService } = await import('../../cloud-functions/_shared/sql-sync.js')
+  const { createIdleAccounts } = await import('../../cloud-functions/_shared/idle-accounts.js')
+  const pg = createMockPgClient()
+  pg.tables.accounts.set('u1', { owner_id: 'u1', revision: 1 })
+  pg.tables.chunks.set('u1|wordRecords|c1', { owner_id: 'u1', table_name: 'wordRecords', chunk_id: 'c1' })
+  pg.tables.reviews.set('u1|cet4|apple', { owner_id: 'u1', dict: 'cet4', word: 'apple' })
+  const svc = createSqlSyncService(pg)
+  const summary = await svc.storageSummary()
+  assert.deepEqual(summary, {
+    storageBackend: 'postgres',
+    sqlAccounts: 1,
+    sqlChunks: 1,
+    sqlReviewStates: 1,
+  })
+  const erased = []
+  const nowMs = Date.parse('2026-12-26T00:00:00Z')
+  const objects = new Map()
+  const store = {
+    async get(k) { return structuredClone(objects.get(k) ?? null) },
+    async setJSON(k, v) { objects.set(k, structuredClone(v)) },
+    async delete(k) { objects.delete(k) },
+    async list({ prefix }) {
+      return { blobs: [...objects.keys()].filter(k => k.startsWith(prefix)).sort().map(key => ({ key })) }
+    },
+  }
+  const uid = 'b'.repeat(32)
+  const hash = 'c'.repeat(64)
+  objects.set(`accounts/${hash}/identity.json`, {
+    userId: uid,
+    username: 'old_student',
+    normalizedUsername: 'old_student',
+    usernameHash: hash,
+    status: 'active',
+    createdAt: '2025-01-01T00:00:00Z',
+  })
+  objects.set(`maintenance/idle/v1/${uid}/fence.json`, {
+    phase: 'draining',
+    createdAt: nowMs - 2 * 86400000,
+    userId: uid,
+  })
+  const idle = createIdleAccounts({
+    store,
+    adminUserId: 'a'.repeat(32),
+    startAt: '2025-01-01T00:00:00Z',
+    execute: true,
+    clock: () => nowMs,
+    onDeleteAccount: async id => { erased.push(id) },
+  })
+  const runRes = await idle.run({ dryRun: false, limit: 5 })
+  assert.equal(runRes.results[0]?.action, 'deleted')
+  assert.deepEqual(erased, [uid])
 })

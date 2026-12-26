@@ -117,3 +117,37 @@ test('malformed list and mismatched identity fail closed rather than showing fal
   f.store.list = async () => ({ blobs: [{ key: 'outside-prefix' }] })
   await assert.rejects(f.overview.read(actor), { statusCode: 503 })
 })
+
+test('SQL-mode administrator overview reads PostgreSQL wordRecordCount and SQL activity day without legacy M3 events', async () => {
+  const f = fixture()
+  const id = f.account('sql-student')
+  const sqlSync = {
+    async meta(ownerId) {
+      assert.equal(ownerId, id)
+      return {
+        hasData: true,
+        revision: 7,
+        seq: 12,
+        logicalFingerprint: 'a'.repeat(64),
+        wordRecordCount: 20345,
+        chunkCount: 52,
+        navigation: { currentDict: 'cet4', currentChapter: 2 },
+        updatedAt: new Date(now - 3600 * 1000).toISOString(),
+        storageBackend: 'postgres',
+      }
+    },
+  }
+  const overview = createAdministratorOverview({
+    store: f.store,
+    administrator: { isAdministrator: (i) => i.userId === actor.userId && ['admin', 'smhe'].includes(i.normalizedUsername) },
+    sqlSync,
+    clock: () => now,
+  })
+  const result = await overview.read(actor)
+  assert.equal(result.basis, 'authenticated-cloud-activity-utc-and-sql-word-records')
+  assert.equal(result.eventualConsistency, false)
+  assert.equal(result.rows.length, 1)
+  assert.equal(result.rows[0].attempts, 20345)
+  assert.equal(result.rows[0].historyComplete, true)
+  assert.deepEqual(result.rows[0].activeDays, ['2026-10-29'])
+})

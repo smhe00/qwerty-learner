@@ -19,7 +19,18 @@ type Row = {
   historyComplete: boolean
   metadataAvailable: boolean
 }
-type Overview = { rows: Row[]; nextCursor: string | null; asOf: string }
+type Overview = { rows: Row[]; nextCursor: string | null; asOf: string; basis?: string }
+type StorageUsage = {
+  accounts: number
+  objects: number
+  reportedBytes: number
+  sizeComplete: boolean
+  storageBackend?: string
+  kvObjects?: number
+  sqlAccounts?: number | null
+  sqlChunks?: number | null
+  sqlReviewStates?: number | null
+}
 type Visitors = { today: number; last7Days: number }
 type Cleanup = {
   executionEnabled: boolean
@@ -62,7 +73,7 @@ export default function AdministratorApplication({ admissionError = '' }: { admi
   const [excludeTests, setExcludeTests] = useState(true)
   const [cleanup, setCleanup] = useState<Cleanup | null>(null)
   const [cleanupCursor, setCleanupCursor] = useState('')
-  const [usage, setUsage] = useState<{ accounts: number; objects: number; reportedBytes: number; sizeComplete: boolean } | null>(null)
+  const [usage, setUsage] = useState<StorageUsage | null>(null)
   const alive = useRef(true)
   useEffect(() => {
     alive.current = true
@@ -145,11 +156,14 @@ export default function AdministratorApplication({ admissionError = '' }: { admi
   const rows = (overview?.rows || []).filter((r) => !excludeTests || !r.testAccount)
   const known = rows.filter((r) => r.metadataAvailable)
   const today = overview?.asOf.slice(0, 10)
+  const isSqlBasis = overview?.basis === 'authenticated-cloud-activity-utc-and-sql-word-records'
   const metrics = [
     ['已核对普通账号', rows.length, '管理员不计入；可排除测试账号'],
     ['今日云端活跃', known.filter((r) => r.activeDays.includes(today || '')).length, '按 UTC 日认证 / 同步活动计算'],
     ['近 7 天云端活跃', known.filter((r) => r.activeDays.length).length, '去重账号；不等于正在在线人数'],
-    ['近 7 天已核对练习', known.reduce((sum, r) => sum + (r.recentAttempts || 0), 0), '按已上云事件去重；不含仅在本机的数据'],
+    isSqlBasis
+      ? ['云端累计练习', known.reduce((sum, r) => sum + (r.attempts || 0), 0), '来自云端 SQL 累计作答统计；不含仅在本机的数据']
+      : ['近 7 天已核对练习', known.reduce((sum, r) => sum + (r.recentAttempts || 0), 0), '按已上云事件去重；不含仅在本机的数据'],
   ] as const
   const feedbackTransport = <T,>(identity: Identity, path: string, body?: unknown) => {
     const session = readAdministratorSession()
@@ -420,8 +434,9 @@ export default function AdministratorApplication({ admissionError = '' }: { admi
                 <section className="admin-card">
                   <h2>云端账号与练习口径</h2>
                   <p>
-                    云端活跃来自认证 / 同步活动，按 UTC 日去重。学习量来自已提交的 V2
-                    学习事件，按练习标识去重；历史全量备份内的旧记录、未登录和离线尚未上传的学习不在这里计数。
+                    {isSqlBasis
+                      ? '云端活跃来自认证 / 同步活动，按 UTC 日去重。学习量来自 PostgreSQL 已同步的累计作答条数；未登录和仅保存在本机尚未同步的练习不在这里计数。'
+                      : '云端活跃来自认证 / 同步活动，按 UTC 日去重。学习量来自已提交的 V2 学习事件，按练习标识去重；历史全量备份内的旧记录、未登录和离线尚未上传的学习不在这里计数。'}
                   </p>
                   <p>目前没有统计匿名访客或“此刻在线”人数，不能用注册数替代真实学习活跃。</p>
                 </section>
@@ -458,8 +473,11 @@ export default function AdministratorApplication({ admissionError = '' }: { admi
                   </button>
                   {usage && (
                     <p>
-                      {usage.accounts} 个账号 · {usage.objects} 个对象 ·{' '}
-                      {usage.sizeComplete ? (usage.reportedBytes / 1048576).toFixed(2) + ' MiB' : '容量未知（平台未提供完整大小）'}
+                      {usage.storageBackend === 'postgres'
+                        ? `${usage.accounts} 个账号 · ${usage.kvObjects ?? usage.objects} 个 KV 对象 · ${usage.sqlChunks ?? '未知'} 个 SQL 分片 · ${usage.sqlReviewStates ?? '未知'} 条复习状态（精确磁盘容量请以 EdgeOne PostgreSQL 控制台为准）`
+                        : `${usage.accounts} 个账号 · ${usage.objects} 个对象 · ${
+                            usage.sizeComplete ? (usage.reportedBytes / 1048576).toFixed(2) + ' MiB' : '容量未知（平台未提供完整大小）'
+                          }`}
                     </p>
                   )}
                 </section>

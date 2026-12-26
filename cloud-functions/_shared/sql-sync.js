@@ -465,6 +465,18 @@ export function createSqlSyncService(pgClient) {
       }
     },
 
+    async storageSummary() {
+      if (typeof pgClient.count !== 'function') {
+        return { storageBackend: 'postgres', sqlAccounts: null, sqlChunks: null, sqlReviewStates: null }
+      }
+      const [sqlAccounts, sqlChunks, sqlReviewStates] = await Promise.all([
+        pgClient.count('qwerty_sync_accounts', { select: 'owner_id', limit: '1000' }).catch(() => null),
+        pgClient.count('qwerty_sync_chunks', { select: 'chunk_id', limit: '5000' }).catch(() => null),
+        pgClient.count('qwerty_review_word_states', { select: 'word', limit: '5000' }).catch(() => null),
+      ])
+      return { storageBackend: 'postgres', sqlAccounts, sqlChunks, sqlReviewStates }
+    },
+
     async eraseAccount(ownerId) {
       return pgClient.rpc('qwerty_sql_delete_account', { p_owner_id: ownerId })
     },

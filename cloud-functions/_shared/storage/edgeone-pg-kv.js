@@ -100,6 +100,38 @@ export function createPostgresKvStore(pgClient, tableName = 'qwerty_kv') {
 
     async list(options = {}) {
       const prefix = typeof options?.prefix === 'string' ? options.prefix : ''
+      if (options?.paginate === false) {
+        const limit = Number.isInteger(options.limit) && options.limit > 0
+          ? Math.min(options.limit, 1000)
+          : 500
+        let offset = 0
+        if (options.cursor !== undefined && options.cursor !== null && options.cursor !== '') {
+          const match = /^pg-offset:(\d+)$/.exec(String(options.cursor))
+          if (!match) throw new Error('Invalid PostgreSQL list cursor')
+          offset = Number(match[1])
+        }
+        const params = {
+          select: 'key',
+          order: 'key.asc',
+          limit: String(limit + 1),
+          offset: String(offset),
+        }
+        if (prefix) params.key = `like.${escapeLikePrefix(prefix)}`
+        const rows = await pgClient.select(tableName, params)
+        const listRows = Array.isArray(rows) ? rows : []
+        const hasMore = listRows.length > limit
+        const pageRows = hasMore ? listRows.slice(0, limit) : listRows
+        const blobs = []
+        for (const row of pageRows) {
+          if (typeof row?.key === 'string' && (!prefix || row.key.startsWith(prefix))) {
+            blobs.push({ key: row.key })
+          }
+        }
+        return hasMore
+          ? { blobs, cursor: `pg-offset:${offset + pageRows.length}` }
+          : { blobs }
+      }
+
       const blobs = []
       const pageSize = 500
       let offset = 0

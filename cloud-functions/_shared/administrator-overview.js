@@ -7,7 +7,7 @@ const DAY = 86400000
 /** Read-only, bounded operating view. Never downloads/decompresses backups or
  * returns learning content, auth records, tokens, password hashes or Blob keys.
  * Listing is eventually consistent; completeness is explicit, never an atomic census. */
-export function createAdministratorOverview({ store, administrator, clock = Date.now }) {
+export function createAdministratorOverview({ store, administrator, sqlSync = null, clock = Date.now }) {
   async function list(prefix, cursor = '', limit = 100) {
     const page = await store.list({ prefix, cursor: cursor || undefined, limit, paginate: false, consistency: 'strong' })
     if (
@@ -61,38 +61,52 @@ export function createAdministratorOverview({ store, administrator, clock = Date
         try {
           const days = Array.from({ length: 7 }, (_, i) => new Date(clock() - i * DAY).toISOString().slice(0, 10))
           const activity = await Promise.all(days.map((day) => read(`maintenance/idle/v1/${identity.userId}/days/${day}.json`)))
-          row.activeDays = days.filter((day, i) => activity[i]?.day === day)
-          const prefix = `users/${identity.userId}/event-batches/v2/`
-          const history = await list(prefix, '', 12)
-          const attempts = new Map()
-          for (const item of history.blobs) {
-            const batch = await read(item.key)
-            if (!Array.isArray(batch?.events)) throw new Error('history missing')
-            for (const event of batch.events) {
-              if (typeof event.attemptId !== 'string' || !Number.isFinite(event.timeStamp)) throw new Error('invalid event')
-              // The same immutable attempt can appear in several envelopes.
-              // A conflicting identity makes this row unknown, not an inflated count.
-              const fingerprint = createHash('sha256')
-                .update(
-                  JSON.stringify(
-                    Object.fromEntries(
-                      Object.keys(event)
-                        .sort()
-                        .map((k) => [k, event[k]]),
-                    ),
-                  ),
-                )
-                .digest('hex')
-              const prior = attempts.get(event.attemptId)
-              if (prior && prior.fingerprint !== fingerprint) throw new Error('conflicting attempt')
-              attempts.set(event.attemptId, { timeStamp: event.timeStamp, fingerprint })
+          const activeSet = new Set(days.filter((day, i) => activity[i]?.day === day))
+          if (sqlSync) {
+            const sqlMeta = await sqlSync.meta(identity.userId)
+            const updatedMs = Date.parse(sqlMeta?.updatedAt || '')
+            if (Number.isFinite(updatedMs)) {
+              const sqlDay = new Date(updatedMs).toISOString().slice(0, 10)
+              if (days.includes(sqlDay)) activeSet.add(sqlDay)
             }
+            row.activeDays = days.filter((day) => activeSet.has(day))
+            row.attempts = Number(sqlMeta?.wordRecordCount || 0)
+            row.recentAttempts = null
+            row.historyComplete = true
+          } else {
+            row.activeDays = days.filter((day) => activeSet.has(day))
+            const prefix = `users/${identity.userId}/event-batches/v2/`
+            const history = await list(prefix, '', 12)
+            const attempts = new Map()
+            for (const item of history.blobs) {
+              const batch = await read(item.key)
+              if (!Array.isArray(batch?.events)) throw new Error('history missing')
+              for (const event of batch.events) {
+                if (typeof event.attemptId !== 'string' || !Number.isFinite(event.timeStamp)) throw new Error('invalid event')
+                // The same immutable attempt can appear in several envelopes.
+                // A conflicting identity makes this row unknown, not an inflated count.
+                const fingerprint = createHash('sha256')
+                  .update(
+                    JSON.stringify(
+                      Object.fromEntries(
+                        Object.keys(event)
+                          .sort()
+                          .map((k) => [k, event[k]]),
+                      ),
+                    ),
+                  )
+                  .digest('hex')
+                const prior = attempts.get(event.attemptId)
+                if (prior && prior.fingerprint !== fingerprint) throw new Error('conflicting attempt')
+                attempts.set(event.attemptId, { timeStamp: event.timeStamp, fingerprint })
+              }
+            }
+            row.attempts = attempts.size
+            row.recentAttempts = [...attempts.values()].filter(
+              ({ timeStamp: t }) => t * 1000 >= clock() - 7 * DAY && t * 1000 <= clock(),
+            ).length
+            row.historyComplete = !history.cursor
           }
-          row.attempts = attempts.size
-          row.recentAttempts = [...attempts.values()].filter(
-            ({ timeStamp: t }) => t * 1000 >= clock() - 7 * DAY && t * 1000 <= clock(),
-          ).length
-          row.historyComplete = !history.cursor
         } catch {
           row.metadataAvailable = false
           row.attempts = null
@@ -104,8 +118,8 @@ export function createAdministratorOverview({ store, administrator, clock = Date
         rows,
         nextCursor: page.cursor || null,
         asOf: new Date(clock()).toISOString(),
-        basis: 'authenticated-cloud-activity-utc-and-uploaded-v2-attempts',
-        eventualConsistency: true,
+        basis: sqlSync ? 'authenticated-cloud-activity-utc-and-sql-word-records' : 'authenticated-cloud-activity-utc-and-uploaded-v2-attempts',
+        eventualConsistency: !sqlSync,
       }
     },
   }

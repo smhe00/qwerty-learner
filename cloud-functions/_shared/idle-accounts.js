@@ -19,7 +19,7 @@ export function isAdministrator(identity, adminUserId) {
 }
 
 export function createIdleAccounts({ store, adminUserId = '', startAt, automaticStart = false, execute = false,
-  clock = Date.now, requestScopedActivity = false } = {}) {
+  clock = Date.now, requestScopedActivity = false, onDeleteAccount = null } = {}) {
   const start = Date.parse(startAt || '')
   const automatic = automaticStart && startAt === undefined
   const configured = automatic || Number.isFinite(start)
@@ -240,6 +240,9 @@ export function createIdleAccounts({ store, adminUserId = '', startAt, automatic
     }
     if ((await get(identityKey(identity.usernameHash)))?.userId !== identity.userId) {
       throw new Error('Account identity changed before finalization')
+    }
+    if (typeof onDeleteAccount === 'function') {
+      await onDeleteAccount(identity.userId)
     }
     for (const blob of await list(root(identity.userId) + 'days/')) await remove(blob.key)
     await remove(root(identity.userId) + 'return.json')

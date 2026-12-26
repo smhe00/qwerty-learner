@@ -565,6 +565,7 @@ async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body
       store: getStore({ name: env.BLOB_STORE_NAME || 'qwerty-data', consistency: 'strong' }),
       adminUserId: administrator.userId, ...idleDeploymentOptions(env),
       requestScopedActivity: fastRead,
+      onDeleteAccount: sqlSync ? userId => sqlSync.eraseAccount(userId) : null,
     })
     const service = makeService(env, storage, idle, administrator, diagnostics, fastRead)
     if (path === '/feedback' || path.startsWith('/feedback/')) {
@@ -598,7 +599,9 @@ async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body
     if (path === '/admin/overview' && request.method === 'GET') {
       const { user } = await service.me(bearer(request))
       const result = await createAdministratorOverview({
-        store: getStore({ name: env.BLOB_STORE_NAME || 'qwerty-data', consistency: 'strong' }), administrator,
+        store: getStore({ name: env.BLOB_STORE_NAME || 'qwerty-data', consistency: 'strong' }),
+        administrator,
+        sqlSync,
       }).read(user, url.searchParams.get('cursor') || '')
       // A revoked administrator cannot receive a completed sensitive scan.
       await service.me(bearer(request))
@@ -614,7 +617,18 @@ async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body
     if (path === '/admin/storage' && request.method === 'GET') {
       const { user } = await service.me(bearer(request))
       await idle.requireAdmin({ ...user, normalizedUsername: user.username.toLowerCase(), status: 'active' })
-      return json({ ok: true, ...await idle.usage() }, 200, cors)
+      const baseUsage = await idle.usage()
+      if (sqlSync && typeof sqlSync.storageSummary === 'function') {
+        const sqlSummary = await sqlSync.storageSummary()
+        return json({
+          ok: true,
+          ...baseUsage,
+          kvObjects: baseUsage.objects,
+          objects: baseUsage.objects + Number(sqlSummary.sqlChunks || 0) + Number(sqlSummary.sqlReviewStates || 0),
+          ...sqlSummary,
+        }, 200, cors)
+      }
+      return json({ ok: true, ...baseUsage }, 200, cors)
     }
     if (path === '/admin/idle' && ['GET', 'POST'].includes(request.method)) {
       const { user } = await service.me(bearer(request))
