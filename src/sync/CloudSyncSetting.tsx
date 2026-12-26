@@ -203,14 +203,6 @@ export default function CloudSyncSetting({
                   云端账号工具
                 </button>
               )}
-              <button
-                type="button"
-                className="text-sm underline disabled:opacity-50"
-                disabled={!enabled || expired}
-                onClick={() => navigateToTool('/?s2-recovery=manage')}
-              >
-                恢复同步
-              </button>
             </div>
           </>
         )}

@@ -2,7 +2,6 @@ import { expect, test, type Page } from '@playwright/test'
 
 const cloudButtons = [
   '立即同步', '查看云端状态', '下载云端备份',
-  '恢复同步',
 ]
 
 async function showData(page: Page) {

@@ -18,6 +18,7 @@ import {
   computeSqlSyncDelta,
 } from './sql-sync-codec'
 import type { SqlSyncChunkPayload, SqlSyncDatabaseMeta, SqlSyncReviewStatePayload } from './sql-sync-codec'
+import type { StartupSyncResult } from './startup-sync-v2'
 import type { S2ExecutionResult } from './v2-manual-executor'
 import type { SyncV2Baseline } from './v2-policy'
 import type { PullJournalPort } from './v2-pull-transaction'
@@ -244,28 +245,53 @@ async function persistBothBaselines(
   }
 }
 
-export async function executeSqlSyncV1(port: SqlSyncExecutionPort): Promise<S2ExecutionResult> {
+export function executeSqlSyncV1(port: SqlSyncExecutionPort, options?: { startup?: false }): Promise<S2ExecutionResult>
+export function executeSqlSyncV1(port: SqlSyncExecutionPort, options?: { startup?: boolean }): Promise<StartupSyncResult>
+export async function executeSqlSyncV1(
+  port: SqlSyncExecutionPort,
+  options: { startup?: boolean } = {},
+): Promise<StartupSyncResult> {
   await port.assertQuiescentOwner()
   if (!port.accountId.trim() || !Number.isSafeInteger(port.registryGeneration) || port.registryGeneration < 1) {
     throw new Error('SQL Sync requires a valid isolated account workspace generation')
   }
   await port.flush()
 
-  const [local, sqlState, v2Baseline, remote] = await Promise.all([
-    port.capture(),
+  // Read lightweight baselines + cloud meta BEFORE capturing full IndexedDB (20,000+ rows).
+  const [sqlState, v2Baseline, remote] = await Promise.all([
     port.readState(),
     port.readV2Baseline(),
     port.getMeta(),
   ])
 
+  // If V2 baseline was cleared (e.g. by portable local V4 backup import), treat sqlState as invalidated too
+  const activeState = v2Baseline === null && sqlState !== null ? null : sqlState
+
+  // Startup fast path (matches startup-sync-v2): when cloud revision & fingerprint match
+  // our verified baseline and cloud chunks do not need compaction, skip full local DB export/hash
+  // so page open & refresh mount immediately.
+  if (
+    options.startup === true &&
+    remote.hasData &&
+    activeState !== null &&
+    v2Baseline !== null &&
+    activeState.revision === remote.revision &&
+    activeState.logicalFingerprint === remote.logicalFingerprint &&
+    v2Baseline.baseRevision === remote.revision &&
+    v2Baseline.logicalFingerprint === remote.logicalFingerprint &&
+    !shouldCompactSqlChunks(remote)
+  ) {
+    await port.assertQuiescentOwner()
+    return { status: 'upload-deferred', revision: remote.revision }
+  }
+
+  const local = await port.capture()
   assertRestorableWorkspaceV4(local)
   if (local.metadata.source.kind !== 'account' || local.metadata.source.accountId !== port.accountId) {
     throw new Error('SQL Sync working workspace immutable account mismatch')
   }
 
   const localFingerprint = await workspaceFingerprintV4(local)
-  // If V2 baseline was cleared (e.g. by portable local V4 backup import), treat sqlState as invalidated too
-  const activeState = v2Baseline === null && sqlState !== null ? null : sqlState
 
   // 1. Exact content match -> NOOP (0 data transfer!), or opportunistic compaction
   //    when fragmented small chunks exceed threshold (repacks atomically via replaceAll CAS).

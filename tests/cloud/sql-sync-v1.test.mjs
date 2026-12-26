@@ -684,6 +684,25 @@ test('full gateway auth, initial chunked import, 1-word incremental sync, blank 
   const metaAfterCompact = (await call('/sync/sql/meta', { token })).data
   assert.ok(metaAfterCompact.chunkCount <= 5, `Expected compacted chunks <= 5, got ${metaAfterCompact.chunkCount}`)
 
+  // 8c. Startup fast path skips full local capture() when cloud revision & fingerprint match baseline
+  let startupCaptureCount = 0
+  const fastPort = {
+    ...makePort(() => localSnap, s => { localSnap = s }, () => savedSqlState, s => { savedSqlState = s }, () => savedV2Baseline, b => { savedV2Baseline = b }),
+    capture: async () => {
+      startupCaptureCount++
+      return structuredClone(localSnap)
+    },
+  }
+  const fastOutcome = await execMod.executeSqlSyncV1(fastPort, { startup: true })
+  assert.equal(fastOutcome.status, 'upload-deferred')
+  assert.equal(fastOutcome.revision, metaAfterCompact.revision)
+  assert.equal(startupCaptureCount, 0, 'Startup fast path must NOT capture full IndexedDB when cloud is unchanged')
+
+  // Explicit sync (startup: false) MUST still run full capture()
+  const explicitOutcome = await execMod.executeSqlSyncV1(fastPort, { startup: false })
+  assert.equal(explicitOutcome.status, 'noop')
+  assert.equal(startupCaptureCount, 1, 'Explicit sync must capture local workspace')
+
   // 9. Account deletion removes ALL SQL rows cleanly
   const del = await call('/auth/account', {
     method: 'DELETE',

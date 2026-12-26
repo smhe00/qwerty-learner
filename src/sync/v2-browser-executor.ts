@@ -89,7 +89,7 @@ export async function executePreMountManualSyncV2(
           await archiveAutomaticV4Merge(accountId, boot.registry.generation, local, remote, candidate)
         },
       },
-    })
+    }, options)
     return sqlOutcome
   }
   const port: SyncV2ExecutionPort = {
