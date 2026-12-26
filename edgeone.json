@@ -8,6 +8,15 @@
       "maxDuration": 60
     }
   },
+  "schedules": [
+    {
+      "name": "pg-daily-keepalive",
+      "cron": "0 4 * * *",
+      "path": "/api/cron/keepalive",
+      "method": "GET",
+      "timezone": "Asia/Shanghai"
+    }
+  ],
   "rewrites": [
     {
       "source": "/*",

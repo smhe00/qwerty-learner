@@ -639,3 +639,73 @@ test('full gateway auth, initial chunked import, 1-word incremental sync, blank 
   assert.equal(pg.tables.chunks.size, 0)
   assert.equal(pg.tables.reviews.size, 0)
 })
+
+test('PostgreSQL keepalive endpoint & EdgeOne daily cron prevent 7-day free-tier pause', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const edgeoneConfig = JSON.parse(readFileSync(join(process.cwd(), 'edgeone.json'), 'utf8'))
+  const keepaliveSchedule = edgeoneConfig.schedules?.find(s => s.name === 'pg-daily-keepalive')
+  assert.deepEqual(keepaliveSchedule, {
+    name: 'pg-daily-keepalive',
+    cron: '0 4 * * *',
+    path: '/api/cron/keepalive',
+    method: 'GET',
+    timezone: 'Asia/Shanghai',
+  })
+
+  const queries = []
+  const healthyPg = {
+    async select(table, params) {
+      queries.push({ table, params })
+      return [{ key: 'secret-internal-key-must-never-leak' }]
+    },
+    async rpc() { return [] },
+  }
+  const resGet = await onRequest({
+    request: new Request('https://q.smhe.cn/api/cron/keepalive', { method: 'GET' }),
+    env: { branch: 'master' },
+    clientIp: '203.0.113.11',
+    pgClient: healthyPg,
+  })
+  assert.equal(resGet.status, 200)
+  const bodyGet = await resGet.json()
+  assert.equal(bodyGet.ok, true)
+  assert.equal(bodyGet.database, 'postgres')
+  assert.equal(bodyGet.keepalive, true)
+  assert.equal(JSON.stringify(bodyGet).includes('secret-internal-key'), false)
+  assert.equal(queries.length, 1)
+  assert.equal(queries[0].table, 'qwerty_kv')
+  assert.deepEqual(queries[0].params, { select: 'key', limit: 1 })
+
+  const resHealthDb = await onRequest({
+    request: new Request('https://q.smhe.cn/api/health?db=1', { method: 'GET' }),
+    env: { branch: 'master' },
+    clientIp: '203.0.113.11',
+    pgClient: healthyPg,
+  })
+  assert.equal(resHealthDb.status, 200)
+  const bodyHealthDb = await resHealthDb.json()
+  assert.equal(bodyHealthDb.ok, true)
+  assert.ok(bodyHealthDb.capabilities.includes('sql-keepalive-v1'))
+  assert.equal(bodyHealthDb.databaseProbe?.ok, true)
+  assert.equal(bodyHealthDb.databaseProbe?.keepalive, true)
+  assert.equal(queries.length, 2)
+
+  const failingPg = {
+    async select() {
+      throw new Error('upstream postgres secret url https://internal.example')
+    },
+    async rpc() { return [] },
+  }
+  const resFail = await onRequest({
+    request: new Request('https://q.smhe.cn/api/cron/keepalive', { method: 'POST' }),
+    env: { branch: 'master' },
+    clientIp: '203.0.113.11',
+    pgClient: failingPg,
+  })
+  assert.equal(resFail.status, 503)
+  const bodyFail = await resFail.json()
+  assert.equal(bodyFail.ok, false)
+  assert.equal(bodyFail.error, 'database_unavailable')
+  assert.equal(JSON.stringify(bodyFail).includes('internal.example'), false)
+})

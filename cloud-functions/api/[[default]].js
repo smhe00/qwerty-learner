@@ -355,6 +355,53 @@ function receiveRoutedJson(request, path, env) {
   return limit ? readJson(request, limit, true) : null
 }
 
+const PG_KEEPALIVE_CACHE_MS = 60 * 1000
+let lastPgKeepalive = null
+
+async function probePostgresKeepalive(pgClient, cacheKey) {
+  const now = Date.now()
+  if (
+    cacheKey &&
+    lastPgKeepalive &&
+    lastPgKeepalive.cacheKey === cacheKey &&
+    now - lastPgKeepalive.at < PG_KEEPALIVE_CACHE_MS
+  ) {
+    return {
+      ok: true,
+      database: 'postgres',
+      keepalive: true,
+      cached: true,
+      latencyMs: lastPgKeepalive.latencyMs,
+      checkedAt: new Date(lastPgKeepalive.at).toISOString(),
+    }
+  }
+  const started = performance.now()
+  try {
+    // Minimal read-only primary-key probe against t_pg; zero writes and zero user data returned.
+    await pgClient.select('qwerty_kv', { select: 'key', limit: 1 }, { retryable: true })
+    const latencyMs = Math.max(0, Math.round(performance.now() - started))
+    if (cacheKey) {
+      lastPgKeepalive = { cacheKey, at: Date.now(), latencyMs }
+    }
+    return {
+      ok: true,
+      database: 'postgres',
+      keepalive: true,
+      cached: false,
+      latencyMs,
+      checkedAt: new Date().toISOString(),
+    }
+  } catch {
+    return {
+      ok: false,
+      database: 'postgres',
+      keepalive: false,
+      error: 'database_unavailable',
+      checkedAt: new Date().toISOString(),
+    }
+  }
+}
+
 export async function onRequest(context) {
   const { request } = context
   const env = runtimeEnvironment(context.env)
@@ -365,8 +412,18 @@ export async function onRequest(context) {
       : null)
   const pgStore = pgClient ? createPostgresKvStore(pgClient) : null
   const sqlSync = pgClient ? createSqlSyncService(pgClient) : null
+  const pgKeepaliveCacheKey = !context.pgClient && env.MY_PG_URL ? String(env.MY_PG_URL).trim() : null
   const path = new URL(request.url).pathname.replace(/^\/api(?=\/|$)/, '')
-  return withPostgresStore(pgStore, () => {
+  return withPostgresStore(pgStore, async () => {
+    // Lightweight read-only PostgreSQL keepalive for EdgeOne Cron (prevents free-tier 7-day pause).
+    if (path === '/cron/keepalive' && ['GET', 'POST'].includes(request.method)) {
+      const cors = corsHeaders(request, env.CORS_ORIGIN || 'same-origin')
+      if (!pgClient) {
+        return json({ ok: true, database: 'none', keepalive: false, checkedAt: new Date().toISOString() }, 200, cors)
+      }
+      const probe = await probePostgresKeepalive(pgClient, pgKeepaliveCacheKey)
+      return json(probe, probe.ok ? 200 : 503, cors)
+    }
     // Public aggregate-only analytics never enters authentication, learning,
     // handoff or idle-maintenance scopes. Its response is always best-effort 204.
     if (path === '/visits') {
@@ -392,11 +449,11 @@ export async function onRequest(context) {
         ? 'v4_direct_body_read_failed' : 'v4_upload_body_read_failed') : null
     if (nativeV4Body) void nativeV4Body.catch(() => {})
     if (receivedBody) void receivedBody.catch(() => {})
-    return withCircleBlobClients(request, () => profileCircleRequest(context, () => withHandoffGateway(context, next => onUncoordinatedRequest(next, receivedBody, nativeV4Body, sqlSync))))
+    return withCircleBlobClients(request, () => profileCircleRequest(context, () => withHandoffGateway(context, next => onUncoordinatedRequest(next, receivedBody, nativeV4Body, sqlSync, pgClient, pgKeepaliveCacheKey))))
   })
 }
 
-async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body = null, sqlSync = null) {
+async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body = null, sqlSync = null, pgClient = null, pgKeepaliveCacheKey = null) {
   const { request } = context
   const env = runtimeEnvironment(context.env)
   const diagnostics = createRequestDiagnostics(context)
@@ -420,9 +477,15 @@ async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body
   let accountDeletionStage = 'identity'
   try {
     if (request.method === 'GET' && (path === '/' || path === '/health')) {
+      const checkDb = url.searchParams.get('db') === '1'
+      const databaseProbe = checkDb
+        ? (pgClient
+          ? await probePostgresKeepalive(pgClient, pgKeepaliveCacheKey)
+          : { ok: true, database: 'none', keepalive: false, checkedAt: new Date().toISOString() })
+        : undefined
       return json(
         {
-          ok: true,
+          ok: databaseProbe ? databaseProbe.ok : true,
           service: 'qwerty-sync-gateway',
           apiVersion: 1,
           // Millisecond-resolution, uncached origin execution time. This is
@@ -463,15 +526,16 @@ async function onUncoordinatedRequest(context, receivedBody = null, nativeV4Body
             // Distinguishes a new backend runtime from a new static build.
             'etest-single-session-relay-v1',
             'single-session-event-no-env-v1',
-            ...(sqlSync ? ['sql-sync-v1'] : []),
+            ...(sqlSync ? ['sql-sync-v1', 'sql-keepalive-v1'] : []),
           ],
           ...(sqlSync ? { storageBackend: 'postgres' } : {}),
+          ...(databaseProbe ? { databaseProbe } : {}),
           // Host is already apparent from the request URL; this probe
           // never exposes credentials, account IDs, store names, or env.
           pilotRequestHost: new URL(request.url).hostname,
           pilotOriginMatched: isIsolatedEtestPilotOrigin(request.url),
         },
-        200,
+        databaseProbe && !databaseProbe.ok ? 503 : 200,
         cors,
       )
     }
