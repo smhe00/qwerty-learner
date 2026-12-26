@@ -56,6 +56,74 @@ export async function renderCloudV4BackupUI(
   panel.append(title, info, status, save, cancel)
   root.replaceChildren(panel)
   await checkOwner()
+  const { supportsSqlSyncV1 } = await import('./sql-sync-capability')
+  if (await supportsSqlSyncV1()) {
+    const [{ getSqlSyncMeta, pullAllSqlSyncDelta }, { assembleWorkspaceFromSqlPull }, { compressCloudV4 }] = await Promise.all([
+      import('./sql-sync-api'),
+      import('./sql-sync-codec'),
+      import('./v4-gzip'),
+    ])
+    const pinnedSql = await getSqlSyncMeta(auth.token)
+    if (!pinnedSql.hasData || !pinnedSql.logicalFingerprint) {
+      status.textContent = '该账号云端 SQL 暂无可以下载的备份。'
+      return
+    }
+    status.textContent = `云端 SQL 第 ${pinnedSql.revision} 版（共 ${pinnedSql.wordRecordCount} 条作答），标准 Backup V4。将校验完整性后下载。`
+    save.disabled = false
+    let busySql = false
+    save.addEventListener('click', () => {
+      if (busySql) return
+      busySql = true
+      save.disabled = true
+      void (async () => {
+        status.textContent = '正在从云端 SQL 拉取全部分片、复习状态并校验逻辑指纹…'
+        await checkOwner()
+        const pulled = await pullAllSqlSyncDelta(auth.token, 0)
+        if (
+          !pulled.hasData ||
+          !pulled.logicalFingerprint ||
+          pulled.revision !== pinnedSql.revision ||
+          pulled.logicalFingerprint !== pinnedSql.logicalFingerprint ||
+          !pulled.navigation ||
+          !pulled.settings ||
+          !pulled.learnRuntime ||
+          !pulled.databaseMeta
+        ) {
+          throw new Error('云端 SQL 版本在导出期间发生变化，请刷新后重试')
+        }
+        const snapshot = await assembleWorkspaceFromSqlPull({
+          accountId: id,
+          logicalFingerprint: pulled.logicalFingerprint,
+          navigation: pulled.navigation,
+          settings: pulled.settings,
+          learnRuntime: pulled.learnRuntime,
+          databaseMeta: pulled.databaseMeta,
+          chunks: pulled.chunks,
+          reviewStates: pulled.reviewStates,
+          baseSnapshot: null,
+        })
+        await checkOwner()
+        const latestSql = await getSqlSyncMeta(auth.token)
+        if (!latestSql.hasData || latestSql.revision !== pinnedSql.revision || latestSql.logicalFingerprint !== pinnedSql.logicalFingerprint) {
+          throw new Error('云端 SQL 版本在导出期间发生变化，请重新读取云端状态')
+        }
+        status.textContent = '校验通过，正在打包标准 V4 压缩文件…'
+        const raw = new TextEncoder().encode(JSON.stringify(snapshot))
+        const bytes = await compressCloudV4(raw)
+        const { saveAs } = await import('file-saver')
+        saveAs(
+          new Blob([bytes], { type: 'application/gzip' }),
+          'Qwerty-Plus-CLOUD-Backup-V4-r' + pinnedSql.revision + '.gz',
+        )
+        status.textContent = '已触发标准 V4 文件下载；云端与本地数据均未修改。'
+      })().catch((error) => {
+        status.textContent = '云端备份失败（没有执行云端写入）：' + (error instanceof Error ? error.message : String(error))
+        busySql = false
+        save.disabled = false
+      })
+    })
+    return
+  }
   const pinned = await getSyncV2Meta(auth.token)
   if (!pinned.hasData) {
     status.textContent = '该账号云端没有可以下载的备份。'
