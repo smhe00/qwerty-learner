@@ -5,6 +5,8 @@
  * while keeping per-word FSRS scheduling states keyed by (dict, word).
  */
 import { sha256Hex } from './sha256-compat'
+import { assembleIncrementalFingerprint } from './sql-word-cache'
+import type { SqlWordRecordsCache } from './sql-word-cache'
 import { createWorkspaceV4, workspaceFingerprintV4 } from './workspace-v4'
 import type { WorkspaceSnapshotV4 } from './workspace-v4'
 
@@ -79,6 +81,9 @@ const CHUNK_ROW_SIZE = 400
 const MAX_CHUNK_COMPRESSED_BYTES = 120 * 1024
 const HASH_CONCURRENCY_BATCH = 256
 const TEXT_ENCODER = new TextEncoder()
+export const MAX_INCREMENTAL_PULL_CHUNKS = 24
+export const MAX_INCREMENTAL_PULL_REVIEWS = 500
+export const MAX_INCREMENTAL_PULL_NEW_WORDS = 5000
 
 async function hashRowsIntoMap(
   rows: Array<Record<string, unknown>>,
@@ -632,4 +637,275 @@ export async function assembleWorkspaceFromSqlPull(input: SqlPullAssembledInput)
     throw new Error(`SQL assembled workspace fingerprint mismatch (expected ${input.logicalFingerprint.slice(0, 12)}, got ${actualFingerprint.slice(0, 12)})`)
   }
   return snapshot
+}
+
+export type IncrementalSqlPullPlan = {
+  patchDatabase: DexieExportShape
+  navigation: WorkspaceSnapshotV4['workspaceData']['navigation']
+  settings: WorkspaceSnapshotV4['workspaceData']['settings']
+  learnRuntime: WorkspaceSnapshotV4['workspaceData']['learnRuntime']
+  totalWordCount: number
+  newWordCount: number
+  logicalFingerprint: string
+  nextWordCache: SqlWordRecordsCache
+  nextIndex: SqlSyncLocalIndex
+}
+
+function hasUniquePrimaryKeys(tableName: string, rows: ReadonlyArray<Record<string, unknown>>): boolean {
+  const seen = new Set<string>()
+  for (const row of rows) {
+    if (tableName === 'achievementEvents') {
+      if (typeof row.eventId !== 'string' || row.eventId.length === 0) return false
+      if (seen.has(row.eventId)) return false
+      seen.add(row.eventId)
+    } else if (tableName === 'achievementStates') {
+      if (typeof row.achievementId !== 'string' || row.achievementId.length === 0) return false
+      if (seen.has(row.achievementId)) return false
+      seen.add(row.achievementId)
+    } else {
+      const id = row.id
+      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) return false
+      const key = String(id)
+      if (seen.has(key)) return false
+      seen.add(key)
+    }
+  }
+  return true
+}
+
+/**
+ * Pure planner for incremental direct-apply SQL pulls (PC 1 -> PC 2 or Mobile -> PC).
+ * Decompresses ONLY the small SQL delta, verifies wordRecords is strictly append-only
+ * above wordCache.maxWordId, merges the 5 small tables in memory, and proves the exact
+ * 256-bit V4 logicalFingerprint via assembleIncrementalFingerprint BEFORE touching
+ * RecordDB or localStorage. Returns null on ANY non-append-only change (compaction,
+ * deletion, modification, ID renumbering, schema drift, or large catch-up), signaling
+ * the caller to fall back cleanly to the full journaled pull.
+ */
+export async function planIncrementalSqlPull(input: {
+  accountId: string
+  localPartialSnapshot: WorkspaceSnapshotV4
+  previousIndex: SqlSyncLocalIndex
+  wordCache: SqlWordRecordsCache
+  pull: {
+    logicalFingerprint: string
+    navigation: WorkspaceSnapshotV4['workspaceData']['navigation']
+    settings: WorkspaceSnapshotV4['workspaceData']['settings']
+    learnRuntime: WorkspaceSnapshotV4['workspaceData']['learnRuntime']
+    databaseMeta: SqlSyncDatabaseMeta
+    chunks: SqlSyncChunkPayload[]
+    reviewStates: SqlSyncReviewStatePayload[]
+  }
+}): Promise<IncrementalSqlPullPlan | null> {
+  if (
+    input.pull.chunks.length > MAX_INCREMENTAL_PULL_CHUNKS ||
+    input.pull.reviewStates.length > MAX_INCREMENTAL_PULL_REVIEWS
+  ) {
+    return null
+  }
+
+  const localDb = getExportShape(input.localPartialSnapshot)
+  const meta = input.pull.databaseMeta
+  if (
+    !meta ||
+    !Array.isArray(meta.tables) ||
+    meta.tables.length === 0 ||
+    meta.tables.length !== localDb.data.tables.length ||
+    (meta.formatName || 'dexie') !== localDb.formatName ||
+    (meta.formatVersion || 1) !== localDb.formatVersion ||
+    (meta.databaseName || 'RecordDB') !== localDb.data.databaseName ||
+    (meta.databaseVersion || 6) !== localDb.data.databaseVersion
+  ) {
+    return null
+  }
+  const localSchemas = new Map(localDb.data.tables.map(t => [t.name, t.schema]))
+  for (const tableDef of meta.tables) {
+    if (localSchemas.get(tableDef.name) !== tableDef.schema) return null
+  }
+
+  const auxMaps: Record<Exclude<SqlChunkTableName, 'wordRecords'>, Map<string, Record<string, unknown>>> = {
+    chapterRecords: new Map(),
+    reviewRecords: new Map(),
+    achievementEvents: new Map(),
+    achievementStates: new Map(),
+  }
+  const reviewMap = new Map<string, Record<string, unknown>>()
+
+  for (const table of localDb.data.data) {
+    if (table.tableName === 'reviewWordStates') {
+      for (const row of table.rows) {
+        reviewMap.set(reviewStateKey(String(row.dict ?? ''), String(row.word ?? '')), structuredClone(row))
+      }
+    } else if (table.tableName in auxMaps) {
+      const name = table.tableName as Exclude<SqlChunkTableName, 'wordRecords'>
+      for (const row of table.rows) {
+        auxMaps[name].set(stableRowKey(name, row), structuredClone(row))
+      }
+    }
+  }
+
+  const incomingWordMap = new Map<string, Record<string, unknown>>()
+  const sortedChunks = [...input.pull.chunks].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+  for (const chunk of sortedChunks) {
+    const rows = await decompressSqlChunk(chunk)
+    if (chunk.tableName === 'wordRecords') {
+      for (const row of rows) {
+        const key = stableRowKey('wordRecords', row)
+        if (key in input.previousIndex.wordKeys) return null
+        incomingWordMap.set(key, row)
+      }
+    } else if (chunk.tableName in auxMaps) {
+      const name = chunk.tableName as Exclude<SqlChunkTableName, 'wordRecords'>
+      const map = auxMaps[name]
+      for (const row of rows) {
+        map.set(stableRowKey(name, row), row)
+      }
+    } else {
+      return null
+    }
+  }
+
+  const newWordRows = Array.from(incomingWordMap.values())
+  if (newWordRows.length > MAX_INCREMENTAL_PULL_NEW_WORDS) return null
+  const seenWordIds = new Set<number>()
+  for (const row of newWordRows) {
+    const id = row.id
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) return null
+    if (input.wordCache.wordCount > 0 && id <= input.wordCache.maxWordId) return null
+    if (seenWordIds.has(id)) return null
+    seenWordIds.add(id)
+  }
+  newWordRows.sort((a, b) => Number(a.id) - Number(b.id))
+
+  const sortedReviews = [...input.pull.reviewStates].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+  for (const item of sortedReviews) {
+    reviewMap.set(reviewStateKey(item.dict, item.word), structuredClone(item.payload))
+  }
+
+  const totalWordCount = input.wordCache.wordCount + newWordRows.length
+  const rowsByTable: Record<string, Array<Record<string, unknown>>> = Object.create(null)
+  for (const tableDef of meta.tables) {
+    const name = tableDef.name
+    if (name === 'wordRecords') {
+      rowsByTable[name] = newWordRows
+    } else if (name === 'reviewWordStates') {
+      const rows = Array.from(reviewMap.values()).sort((a, b) => Number(a.id ?? 0) - Number(b.id ?? 0))
+      if (!hasUniquePrimaryKeys(name, rows)) return null
+      rowsByTable[name] = rows
+    } else if (name in auxMaps) {
+      const rows = Array.from(auxMaps[name as Exclude<SqlChunkTableName, 'wordRecords'>].values())
+        .sort((a, b) => Number(a.id ?? 0) - Number(b.id ?? 0))
+      if (!hasUniquePrimaryKeys(name, rows)) return null
+      rowsByTable[name] = rows
+    } else {
+      return null
+    }
+  }
+
+  const buildDataTables = (wordRows: Array<Record<string, unknown>>): DexieExportTable[] =>
+    meta.tables.map(tableDef => {
+      const extra = meta.tableMeta?.[tableDef.name] || {}
+      return {
+        tableName: tableDef.name,
+        inbound: extra.inbound ?? true,
+        rows: tableDef.name === 'wordRecords' ? wordRows : rowsByTable[tableDef.name],
+        ...(extra.$types !== undefined ? { $types: structuredClone(extra.$types) } : {}),
+      }
+    })
+
+  const nextPartialSnapshot = createWorkspaceV4(
+    {
+      database: {
+        formatName: meta.formatName || 'dexie',
+        formatVersion: meta.formatVersion || 1,
+        data: {
+          databaseName: meta.databaseName || 'RecordDB',
+          databaseVersion: meta.databaseVersion || 6,
+          tables: meta.tables.map(t => ({
+            name: t.name,
+            schema: t.schema,
+            rowCount: t.name === 'wordRecords' ? totalWordCount : rowsByTable[t.name].length,
+          })),
+          data: buildDataTables([]),
+        },
+      },
+      learnRuntime: structuredClone(input.pull.learnRuntime),
+      settings: structuredClone(input.pull.settings),
+      navigation: structuredClone(input.pull.navigation),
+    },
+    {
+      createdAt: new Date().toISOString(),
+      source: { kind: 'account', accountId: input.accountId },
+    },
+  )
+
+  const assembled = await assembleIncrementalFingerprint({
+    accountId: input.accountId,
+    partialSnapshot: nextPartialSnapshot,
+    wordCache: input.wordCache,
+    exportedNewWordRows: newWordRows,
+    totalWordCount,
+  })
+  if (!assembled || assembled.logicalFingerprint !== input.pull.logicalFingerprint) {
+    return null
+  }
+
+  // Incrementally update local SQL index without touching or re-hashing historical wordRecords.
+  const wordKeys: Record<string, string> = Object.assign(Object.create(null), input.previousIndex.wordKeys)
+  await hashRowsIntoMap(newWordRows, wordKeys, row => stableRowKey('wordRecords', row))
+  const auxHashes: SqlSyncLocalIndex['auxHashes'] = {
+    chapterRecords: Object.create(null),
+    reviewRecords: Object.create(null),
+    achievementEvents: Object.create(null),
+    achievementStates: Object.create(null),
+  }
+  const reviewHashes: Record<string, string> = Object.create(null)
+  await hashRowsIntoMap(
+    rowsByTable.reviewWordStates,
+    reviewHashes,
+    row => reviewStateKey(String(row.dict ?? ''), String(row.word ?? '')),
+  )
+  const auxNames: Array<Exclude<SqlChunkTableName, 'wordRecords'>> = [
+    'chapterRecords',
+    'reviewRecords',
+    'achievementEvents',
+    'achievementStates',
+  ]
+  for (const name of auxNames) {
+    await hashRowsIntoMap(
+      rowsByTable[name],
+      auxHashes[name],
+      row => stableRowKey(name, row),
+      name === 'achievementEvents'
+        ? key => (key.startsWith('e:') ? input.previousIndex.auxHashes.achievementEvents?.[key] : undefined)
+        : undefined,
+    )
+  }
+
+  const patchDatabase: DexieExportShape = {
+    formatName: meta.formatName || 'dexie',
+    formatVersion: meta.formatVersion || 1,
+    data: {
+      databaseName: meta.databaseName || 'RecordDB',
+      databaseVersion: meta.databaseVersion || 6,
+      tables: meta.tables.map(t => ({
+        name: t.name,
+        schema: t.schema,
+        rowCount: rowsByTable[t.name].length,
+      })),
+      data: buildDataTables(newWordRows),
+    },
+  }
+
+  return {
+    patchDatabase,
+    navigation: structuredClone(input.pull.navigation),
+    settings: structuredClone(input.pull.settings),
+    learnRuntime: structuredClone(input.pull.learnRuntime),
+    totalWordCount,
+    newWordCount: newWordRows.length,
+    logicalFingerprint: assembled.logicalFingerprint,
+    nextWordCache: assembled.nextWordCache,
+    nextIndex: { wordKeys, auxHashes, reviewHashes },
+  }
 }

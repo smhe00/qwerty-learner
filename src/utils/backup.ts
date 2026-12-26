@@ -1,7 +1,7 @@
 import { createDexieImportBlob } from './db/dexie-import-blob'
 import { clearAllLearnDailySessions } from '@/learn/daily-session'
 import { DEFAULT_DICTIONARY_ID } from '@/resources/defaultDictionary'
-import { db } from '@/utils/db'
+import { db } from './db/core'
 import { peakImportFile } from 'dexie-export-import'
 
 export const BACKUP_FORMAT_VERSION = 'qwerty-backup-v3'

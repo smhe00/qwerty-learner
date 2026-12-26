@@ -24,6 +24,7 @@ import type { WorkspaceSnapshotV4 } from './workspace-v4'
 export type S2ExecutionResult =
   | { status: 'noop'; revision: number }
   | { status: 'pushed'; revision: number }
+  | { status: 'pulled'; revision: number }
   | { status: 'pull-reload-required'; revision: number; automaticMerge?: true }
   | { status: 'blocked' | 'conflict'; reason: string }
 

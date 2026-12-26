@@ -13,12 +13,20 @@ import { secureRandomUuid } from './sha256-compat'
 import type { SqlSyncCommitResponse, SqlSyncMeta, SqlSyncPullPage } from './sql-sync-api'
 import type { SqlSyncBaselineState } from './sql-sync-baseline'
 import {
+  MAX_INCREMENTAL_PULL_NEW_WORDS,
   assembleWorkspaceFromSqlPull,
   buildSqlSyncIndex,
   computeIncrementalSqlDelta,
   computeSqlSyncDelta,
+  planIncrementalSqlPull,
 } from './sql-sync-codec'
-import type { SqlSyncChunkPayload, SqlSyncDatabaseMeta, SqlSyncDelta, SqlSyncReviewStatePayload } from './sql-sync-codec'
+import type {
+  IncrementalSqlPullPlan,
+  SqlSyncChunkPayload,
+  SqlSyncDatabaseMeta,
+  SqlSyncDelta,
+  SqlSyncReviewStatePayload,
+} from './sql-sync-codec'
 import { buildSqlWordRecordsCache } from './sql-word-cache'
 import type { SqlWordRecordsCache } from './sql-word-cache'
 import type { StartupSyncResult } from './startup-sync-v2'
@@ -52,6 +60,11 @@ export type SqlSyncExecutionPort = {
   readWordCache?(): Promise<SqlWordRecordsCache | null>
   saveWordCache?(cache: SqlWordRecordsCache): Promise<void>
   captureIncremental?(wordCache: SqlWordRecordsCache): Promise<IncrementalWordCaptureV4 | null>
+  applyIncrementalPull?(
+    plan: IncrementalSqlPullPlan,
+    previousWordCache: SqlWordRecordsCache,
+    expectedFingerprint: string,
+  ): Promise<void>
   readV2Baseline(): Promise<SyncV2Baseline | null>
   compareAndSwapV2Baseline(expected: SyncV2Baseline | null, next: SyncV2Baseline): Promise<void>
   getMeta(): Promise<SqlSyncMeta>
@@ -188,8 +201,9 @@ async function pullRemoteSnapshot(
   port: SqlSyncExecutionPort,
   baseSnapshot: WorkspaceSnapshotV4 | null,
   sinceSeq: number,
+  prefetchedPull?: SqlSyncPullData | null,
 ): Promise<{ snapshot: WorkspaceSnapshotV4; pull: SqlSyncPullData }> {
-  const pull = await port.pull(sinceSeq)
+  const pull = prefetchedPull ?? (await port.pull(sinceSeq))
   if (!pull.hasData || !pull.logicalFingerprint || !pull.navigation || !pull.settings || !pull.learnRuntime || !pull.databaseMeta) {
     throw new Error('Cloud SQL pull returned incomplete workspace head')
   }
@@ -378,6 +392,122 @@ export async function executeSqlSyncV1(
     }
   }
 
+  // Incremental fast-pull path (PC 1 -> PC 2 or Mobile -> PC daily catch-up):
+  // When remote advanced ahead of our verified local baseline with an append-only
+  // delta and our local wordCache is valid, verify local has ZERO edits (~15 ms),
+  // pull ONLY the ~2 KB SQL delta, prove the exact SHA-256 logicalFingerprint in
+  // memory BEFORE touching storage, then apply ONLY the new wordRecords + 5 small
+  // tables in a single atomic RecordDB transaction with 0 page reloads!
+  let prefetchedDeltaPull: SqlSyncPullData | null = null
+  if (
+    remote.hasData &&
+    activeState !== null &&
+    v2Baseline !== null &&
+    wordCache !== null &&
+    remote.revision > activeState.revision &&
+    v2Baseline.baseRevision === activeState.revision &&
+    v2Baseline.logicalFingerprint === activeState.logicalFingerprint &&
+    wordCache.revision === activeState.revision &&
+    wordCache.logicalFingerprint === activeState.logicalFingerprint &&
+    remote.wordRecordCount >= wordCache.wordCount &&
+    remote.wordRecordCount - wordCache.wordCount <= MAX_INCREMENTAL_PULL_NEW_WORDS &&
+    port.captureIncremental &&
+    port.applyIncrementalPull &&
+    !(await port.journal.read())
+  ) {
+    const incLocal = await port.captureIncremental(wordCache).catch(() => null)
+    if (incLocal && incLocal.logicalFingerprint === activeState.logicalFingerprint) {
+      const deltaPull = await port.pull(activeState.seq)
+      if (
+        deltaPull.hasData &&
+        deltaPull.revision > activeState.revision &&
+        deltaPull.logicalFingerprint &&
+        deltaPull.navigation &&
+        deltaPull.settings &&
+        deltaPull.learnRuntime &&
+        deltaPull.databaseMeta
+      ) {
+        let plan: IncrementalSqlPullPlan | null = null
+        let planDecompressFailed = false
+        try {
+          plan = await planIncrementalSqlPull({
+            accountId: port.accountId,
+            localPartialSnapshot: incLocal.partialSnapshot,
+            previousIndex: activeState.index,
+            wordCache,
+            pull: {
+              logicalFingerprint: deltaPull.logicalFingerprint,
+              navigation: deltaPull.navigation,
+              settings: deltaPull.settings,
+              learnRuntime: deltaPull.learnRuntime,
+              databaseMeta: deltaPull.databaseMeta,
+              chunks: deltaPull.chunks,
+              reviewStates: deltaPull.reviewStates,
+            },
+          })
+        } catch {
+          planDecompressFailed = true
+        }
+        if (plan) {
+          await port.assertQuiescentOwner()
+          try {
+            await port.applyIncrementalPull(plan, wordCache, deltaPull.logicalFingerprint)
+          } catch {
+            // Local was proven unchanged (0 user edits). If direct-apply failed
+            // after potentially touching RecordDB/localStorage, fail closed by
+            // staging a verified full sinceSeq=0 pull journal for clean reload
+            // recovery instead of falling through into conflict merge.
+            await port.assertQuiescentOwner()
+            const { snapshot: fullTarget, pull: fullPull } = await pullRemoteSnapshot(port, null, 0)
+            assertRestorableWorkspaceV4(fullTarget)
+            const fullIndex = await buildSqlSyncIndex(fullTarget)
+            await port.journal.stage({
+              version: 1,
+              accountId: port.accountId,
+              registryGeneration: port.registryGeneration,
+              revision: fullPull.revision,
+              fingerprint: fullPull.logicalFingerprint as string,
+              oldBaseline: v2Baseline,
+              snapshot: fullTarget,
+            })
+            await port.saveState({
+              accountId: port.accountId,
+              revision: fullPull.revision,
+              seq: fullPull.seq,
+              logicalFingerprint: fullPull.logicalFingerprint as string,
+              navigation: structuredClone(fullTarget.workspaceData.navigation),
+              index: fullIndex,
+            })
+            await saveWordCacheBestEffort(
+              port,
+              buildSqlWordRecordsCache({
+                accountId: port.accountId,
+                revision: fullPull.revision,
+                logicalFingerprint: fullPull.logicalFingerprint as string,
+                snapshot: fullTarget,
+              }),
+            )
+            return { status: 'pull-reload-required', revision: fullPull.revision }
+          }
+          await persistBothBaselines(port, v2Baseline, {
+            revision: deltaPull.revision,
+            seq: deltaPull.seq,
+            logicalFingerprint: deltaPull.logicalFingerprint,
+            navigation: plan.navigation,
+            index: plan.nextIndex,
+            wordCache: plan.nextWordCache,
+          })
+          return { status: 'pulled', revision: deltaPull.revision }
+        }
+        if (!planDecompressFailed) {
+          // Reuse this already-fetched delta in the full-pull fallback below so
+          // compaction/non-append-only pulls never pay for a duplicate download.
+          prefetchedDeltaPull = deltaPull
+        }
+      }
+    }
+  }
+
   const local = await port.capture()
   assertRestorableWorkspaceV4(local)
   if (local.metadata.source.kind !== 'account' || local.metadata.source.accountId !== port.accountId) {
@@ -479,6 +609,7 @@ export async function executeSqlSyncV1(
       port,
       localUnchanged ? local : null,
       localUnchanged && activeState ? activeState.seq : 0,
+      localUnchanged && activeState ? prefetchedDeltaPull : null,
     )
     assertRestorableWorkspaceV4(target)
     await port.saveSource(local)

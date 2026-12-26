@@ -19,6 +19,8 @@ import type { WorkspaceIdentityV4, WorkspaceSnapshotV4 } from './workspace-v4'
 import { assertV4SourceRowsMatchExport } from './v4-table-audit'
 import { assembleIncrementalFingerprint } from './sql-word-cache'
 import type { SqlWordRecordsCache } from './sql-word-cache'
+import type { IncrementalSqlPullPlan } from './sql-sync-codec'
+import { refreshWorkspaceMigrationWitness } from './workspace-storage-witness'
 import { exportDB } from 'dexie-export-import'
 import {
   readLearningState,
@@ -561,17 +563,127 @@ function clearWorkspaceStorage(): void {
   resetReviewModeInfoAfterRestore()
 }
 
-function applyWorkspaceStorage(snapshot: WorkspaceSnapshotV4): void {
+function applyWorkspaceStorageFields(
+  fields: Pick<WorkspaceSnapshotV4['workspaceData'], 'settings' | 'learnRuntime' | 'navigation'>,
+): void {
   clearWorkspaceStorage()
-  for (const [key, value] of Object.entries(snapshot.workspaceData.settings.values)) {
+  for (const [key, value] of Object.entries(fields.settings.values)) {
     localStorage.setItem(key, JSON.stringify(value))
   }
-  for (const [dict, session] of Object.entries(
-    snapshot.workspaceData.learnRuntime.dailySessions,
-  )) {
+  for (const [dict, session] of Object.entries(fields.learnRuntime.dailySessions)) {
     localStorage.setItem(DAILY_SESSION_PREFIX + dict, JSON.stringify(session))
   }
-  restoreLearningState(snapshot.workspaceData.navigation)
+  restoreLearningState(fields.navigation)
+}
+
+function applyWorkspaceStorage(snapshot: WorkspaceSnapshotV4): void {
+  applyWorkspaceStorageFields(snapshot.workspaceData)
+}
+
+const INCREMENTAL_APPLY_BATCH = 2500
+
+/**
+ * Direct atomic delta apply for append-only SQL pulls (PC 1 -> PC 2 or Mobile -> PC).
+ * Decodes ONLY the new wordRecords + 5 small tables in a disposable scratch DB,
+ * applies them in a single atomic RecordDB transaction without touching historical
+ * wordRecords, updates localStorage + witness, and independently verifies the
+ * post-write V4 SHA-256 fingerprint via captureIncrementalWordDeltaV4.
+ */
+export async function applyIncrementalSqlPullV4(
+  expectedSource: WorkspaceIdentityV4,
+  plan: IncrementalSqlPullPlan,
+  previousWordCache: SqlWordRecordsCache,
+  expectedFingerprint: string,
+): Promise<void> {
+  if (expectedSource.kind !== 'account' || expectedSource.accountId !== previousWordCache.accountId) {
+    throw new Error('Incremental SQL pull owner mismatch')
+  }
+  if (plan.logicalFingerprint !== expectedFingerprint) {
+    throw new Error('Incremental SQL pull fingerprint mismatch')
+  }
+  if (db.name !== plan.patchDatabase.data.databaseName) {
+    throw new Error('Incremental SQL pull database name mismatch')
+  }
+
+  const stage = new Dexie('qwerty-v4-inc-pull-' + secureRandomUuid())
+  try {
+    stage.version(db.verno).stores(Object.fromEntries(db.tables.map(t => [
+      t.name, [t.schema.primKey.src, ...t.schema.indexes.map(i => i.src)].join(','),
+    ])))
+    await decodeV4Batches(stage, {
+      ...plan.patchDatabase,
+      data: { ...plan.patchDatabase.data, databaseName: stage.name },
+    })
+
+    await flushReviewRecordWrites()
+    await db.transaction('rw', db.tables, async () => {
+      const currentWordCount = await db.wordRecords.count()
+      if (currentWordCount !== previousWordCache.wordCount) {
+        throw new Error('Incremental SQL pull wordRecords count changed before commit')
+      }
+      if (previousWordCache.wordCount > 0) {
+        const firstWord = await db.wordRecords.orderBy('id').first()
+        const lastWord = await db.wordRecords.orderBy('id').last()
+        if ((firstWord?.id ?? null) !== previousWordCache.minWordId || lastWord?.id !== previousWordCache.maxWordId) {
+          throw new Error('Incremental SQL pull wordRecords boundary changed before commit')
+        }
+      }
+
+      if (plan.newWordCount > 0) {
+        const fromWords = stage.table('wordRecords')
+        let lastKey: unknown
+        for (let i = 0; i < plan.newWordCount; i += INCREMENTAL_APPLY_BATCH) {
+          const rows = await Dexie.waitFor(Dexie.ignoreTransaction(() => {
+            const page = i === 0 ? fromWords.toCollection() : fromWords.where(':id').above(lastKey)
+            return page.limit(INCREMENTAL_APPLY_BATCH).raw().toArray()
+          }))
+          if (!rows.length) throw new Error('Missing incremental SQL pull wordRecords batch')
+          await db.wordRecords.bulkAdd(rows)
+          lastKey = rows[rows.length - 1][db.wordRecords.schema.primKey.name]
+        }
+      }
+      if (await db.wordRecords.count() !== plan.totalWordCount) {
+        throw new Error('Incremental SQL pull wordRecords total count mismatch')
+      }
+
+      for (const table of db.tables) {
+        if (table.name === 'wordRecords') continue
+        await table.clear()
+        const from = stage.table(table.name)
+        const entry = plan.patchDatabase.data.data.find(t => t.tableName === table.name)
+        if (!entry) throw new Error('Missing incremental SQL pull table data: ' + table.name)
+        const expected = entry.rows.length
+        let lastKey: unknown
+        for (let i = 0; i < expected; i += INCREMENTAL_APPLY_BATCH) {
+          const rows = await Dexie.waitFor(Dexie.ignoreTransaction(() => {
+            const page = i === 0 ? from.toCollection() : from.where(':id').above(lastKey)
+            return page.limit(INCREMENTAL_APPLY_BATCH).raw().toArray()
+          }))
+          if (!rows.length) throw new Error('Missing incremental SQL pull batch: ' + table.name)
+          await table.bulkAdd(rows)
+          lastKey = rows[rows.length - 1][table.schema.primKey.name]
+        }
+        if (await table.count() !== expected) {
+          throw new Error('Incremental SQL pull table size mismatch: ' + table.name)
+        }
+      }
+    })
+  } finally {
+    stage.close()
+    await stage.delete()
+  }
+
+  applyWorkspaceStorageFields({
+    settings: plan.settings,
+    learnRuntime: plan.learnRuntime,
+    navigation: plan.navigation,
+  })
+  refreshWorkspaceMigrationWitness()
+
+  const readback = await captureIncrementalWordDeltaV4(expectedSource, previousWordCache)
+  if (!readback || readback.logicalFingerprint !== expectedFingerprint) {
+    throw new Error('Incremental SQL pull post-write verification mismatch')
+  }
 }
 
 /**

@@ -387,6 +387,8 @@ async function start(): Promise<void> {
             ? '同步完成：本地和云端已经一致，没有传输完整数据。'
             : status === 'pushed'
             ? '同步完成：本地进度已安全上传至云端。'
+            : status === 'pulled'
+            ? '同步完成：已快速拉取云端最新进度。'
             : status === 'pull-reload-required'
             ? '同步完成：已安全恢复云端进度。'
             : status === 'conflict'
@@ -395,7 +397,7 @@ async function start(): Promise<void> {
         if (isLearnBlock) {
           const { saveLearnBlockSyncOutcome } = await import('./sync/learn-block-sync')
           const outcome =
-            status === 'noop' || status === 'pushed' || status === 'pull-reload-required'
+            status === 'noop' || status === 'pushed' || status === 'pulled' || status === 'pull-reload-required'
               ? { kind: 'ok' as const, message: note }
               : { kind: 'failed' as const, message: note + ' 本机学习记录仍已保存。' }
           saveLearnBlockSyncOutcome(outcome)
@@ -416,7 +418,7 @@ async function start(): Promise<void> {
             window.location.replace(quickSyncReturnPath(quickAccountId))
             return
           }
-          const safe = status === 'noop' || status === 'pushed'
+          const safe = status === 'noop' || status === 'pushed' || status === 'pulled'
           const destination = finalizeQuickSync(quickAccountId, {
             kind: safe ? 'ok' : 'failed',
             message: note,

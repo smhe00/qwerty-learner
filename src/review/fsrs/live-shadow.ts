@@ -5,7 +5,7 @@ import {
 } from './replay'
 import type { FsrsLiveShadowObservationV1 } from './types'
 import type { IReviewWordState } from '../types'
-import { db } from '@/utils/db'
+import { db } from '@/utils/db/core'
 
 export async function persistFsrsLiveShadowObservation(input: {
   dict: string

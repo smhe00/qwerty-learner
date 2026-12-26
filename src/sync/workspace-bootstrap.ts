@@ -266,12 +266,12 @@ export async function prepareGuardedWorkspaceBoot(
       report(onStage, 'syncing')
       const { checkAccountV4AfterAuthentication } = await import('./account-login-v4-check')
       const result = await checkAccountV4AfterAuthentication({ startup: true })
-      fullDataSynced = result.status === 'noop' || result.status === 'pushed'
+      fullDataSynced = result.status === 'noop' || result.status === 'pushed' || result.status === 'pulled'
       uploadDeferred = result.status === 'upload-deferred'
       if (result.status === 'pending') networkSettled = false
       // Fixed status only: no identity, token, payload or private error.
       sessionStorage.setItem('qwerty.s2.startup-check.v1', result.status)
-      if (result.status !== 'noop') {
+      if (result.status !== 'noop' && result.status !== 'pulled') {
         sessionStorage.setItem('qwerty.s2.last-sync-result', result.detail)
       }
       if (result.status === 'pull-staged') {

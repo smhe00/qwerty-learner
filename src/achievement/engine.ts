@@ -6,7 +6,7 @@ import {
   achievementById,
   achievementDefinitions,
 } from '@/resources/achievementCulture'
-import { db } from '@/utils/db'
+import { db } from '@/utils/db/core'
 import {
   SUPPORTED_WORD_METRICS,
   conditionSatisfied,

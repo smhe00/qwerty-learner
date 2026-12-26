@@ -1249,3 +1249,307 @@ test('SQL pull caps oversized server page requests and adaptively splits truncat
     globalThis.REACT_APP_DEPLOY_ENV = origDeploy
   }
 })
+
+test('two-PC incremental direct-apply SQL pull catches up with 0 full captures / 0 reloads and fails closed on deletions, conflicts, or apply errors', async () => {
+  const pg = createMockPgClient()
+  const v4 = await bundleTs('src/sync/workspace-v4.ts')
+  const execMod = await bundleTs('src/sync/sql-sync-executor.ts')
+  const cacheMod = await bundleTs('src/sync/sql-word-cache.ts')
+
+  const call = async (path, { method = 'GET', token, body } = {}) => {
+    const headers = { Accept: 'application/json' }
+    if (token) headers.Authorization = 'Bearer ' + token
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
+    const req = new Request('https://t.smhe.cn/api' + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    const res = await onRequest({ request: req, env: { branch: 'etest' }, clientIp: '203.0.113.24', pgClient: pg })
+    const data = await res.json()
+    return { status: res.status, data }
+  }
+
+  const reg = await call('/auth/register', {
+    method: 'POST',
+    body: { username: 'sql_two_pc_pull', password: 'StrongPassword123!', deviceId: 'pc-1' },
+  })
+  assert.equal(reg.status, 201)
+  const token = reg.data.token
+  const accountId = reg.data.user.userId
+
+  const makeWords = (startId, count, prefix = 'w') =>
+    Array.from({ length: count }, (_, i) => ({
+      id: startId + i,
+      attemptId: `77777777-7777-4777-8777-${String(startId + i).padStart(12, '0')}`,
+      word: `${prefix}-${(startId + i) % 80}`,
+      dict: 'cet4',
+      chapter: Math.floor((startId + i - 1) / 20),
+      timeStamp: 1800000000 + startId + i,
+      timing: [100, 90, 110],
+      wrongCount: (startId + i) % 7 === 0 ? 1 : 0,
+      mistakes: (startId + i) % 7 === 0 ? { 0: ['q'] } : {},
+    }))
+
+  const makeReviews = (count) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: i + 1,
+      dict: 'cet4',
+      word: `w-${i}`,
+      nextReviewAt: 1800100000 + i * 60,
+      lastReviewedAt: 1800000000 + i,
+      reviewCount: 2,
+      stability: 4.5,
+      difficulty: 5.1,
+    }))
+
+  // Helper simulating a full PC device with local RecordDB + wordCache + incremental pull applier
+  const createPc = (initialSnap) => {
+    const dev = {
+      snap: structuredClone(initialSnap),
+      sqlState: null,
+      v2Baseline: null,
+      wordCache: null,
+      fullCaptures: 0,
+      incCaptures: 0,
+      directApplies: 0,
+      journalStages: 0,
+      mergeBuilds: 0,
+      failNextDirectApply: false,
+    }
+    const port = {
+      accountId,
+      registryGeneration: 1,
+      assertQuiescentOwner: async () => {},
+      flush: async () => {},
+      capture: async () => {
+        dev.fullCaptures++
+        return structuredClone(dev.snap)
+      },
+      readState: async () => structuredClone(dev.sqlState),
+      saveState: async s => { dev.sqlState = { ...structuredClone(s), version: 1, syncedAt: new Date().toISOString() } },
+      readWordCache: async () => structuredClone(dev.wordCache),
+      saveWordCache: async c => { dev.wordCache = structuredClone(c) },
+      captureIncremental: async wordCache => {
+        dev.incCaptures++
+        const allWords = dev.snap.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords').rows
+        if (allWords.length < wordCache.wordCount) return null
+        const newRows = wordCache.wordCount > 0
+          ? allWords.filter(r => r.id > wordCache.maxWordId)
+          : allWords
+        if (allWords.length !== wordCache.wordCount + newRows.length) return null
+        const partial = structuredClone(dev.snap)
+        partial.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords').rows = []
+        const assembled = await cacheMod.assembleIncrementalFingerprint({
+          accountId,
+          partialSnapshot: partial,
+          wordCache,
+          exportedNewWordRows: structuredClone(newRows),
+          totalWordCount: allWords.length,
+        })
+        if (!assembled) return null
+        return {
+          partialSnapshot: partial,
+          newWordRows: structuredClone(newRows),
+          totalWordCount: allWords.length,
+          logicalFingerprint: assembled.logicalFingerprint,
+          nextWordCache: assembled.nextWordCache,
+        }
+      },
+      applyIncrementalPull: async (plan, previousWordCache, expectedFingerprint) => {
+        dev.directApplies++
+        if (dev.failNextDirectApply) {
+          dev.failNextDirectApply = false
+          // Simulate a partial/corrupted local write before post-write verification fails!
+          dev.snap.workspaceData.navigation.currentChapter = 999
+          throw new Error('Incremental SQL pull post-write verification mismatch')
+        }
+        assert.equal(plan.logicalFingerprint, expectedFingerprint)
+        const existingWords = dev.snap.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords').rows
+        assert.equal(existingWords.length, previousWordCache.wordCount)
+        const patchWords = plan.patchDatabase.data.data.find(t => t.tableName === 'wordRecords').rows
+        const combinedWords = [...existingWords, ...structuredClone(patchWords)]
+        assert.equal(combinedWords.length, plan.totalWordCount)
+        const nextDb = structuredClone(plan.patchDatabase)
+        nextDb.data.tables.find(t => t.name === 'wordRecords').rowCount = combinedWords.length
+        nextDb.data.data.find(t => t.tableName === 'wordRecords').rows = combinedWords
+        dev.snap = v4.createWorkspaceV4(
+          {
+            database: nextDb,
+            learnRuntime: structuredClone(plan.learnRuntime),
+            settings: structuredClone(plan.settings),
+            navigation: structuredClone(plan.navigation),
+          },
+          { createdAt: new Date().toISOString(), source: { kind: 'account', accountId } },
+        )
+        assert.equal(await v4.workspaceFingerprintV4(dev.snap), expectedFingerprint)
+      },
+      readV2Baseline: async () => structuredClone(dev.v2Baseline),
+      compareAndSwapV2Baseline: async (_e, n) => { dev.v2Baseline = structuredClone(n) },
+      getMeta: async () => (await call('/sync/sql/meta', { token })).data,
+      stage: async input => (await call('/sync/sql/stage', { method: 'POST', token, body: input })).data,
+      commit: async input => (await call('/sync/sql/commit', { method: 'POST', token, body: input })).data,
+      pull: async sinceSeq => (await call(`/sync/sql/pull?sinceSeq=${sinceSeq}&chunkLimit=50&reviewLimit=400`, { token })).data,
+      saveSource: async () => {},
+      journal: {
+        pending: null,
+        read: async () => null,
+        stage: async entry => {
+          dev.journalStages++
+          dev.snap = structuredClone(entry.snapshot)
+          dev.v2Baseline = {
+            accountId,
+            baseRevision: entry.revision,
+            logicalFingerprint: entry.fingerprint,
+            navigation: structuredClone(entry.snapshot.workspaceData.navigation),
+          }
+        },
+        finalize: async () => {},
+      },
+      automaticMerge: {
+        build: async (local, remote) => {
+          dev.mergeBuilds++
+          const mergedWords = new Map()
+          for (const src of [remote, local]) {
+            for (const r of src.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords').rows) {
+              mergedWords.set(r.attemptId, structuredClone(r))
+            }
+          }
+          const rows = Array.from(mergedWords.values()).sort((a, b) => a.timeStamp - b.timeStamp)
+            .map((r, idx) => ({ ...r, id: idx + 1 }))
+          return makeSnapshot(
+            accountId,
+            rows,
+            structuredClone(remote.workspaceData.database.data.data.find(t => t.tableName === 'reviewWordStates').rows),
+            Math.max(local.workspaceData.navigation.currentChapter, remote.workspaceData.navigation.currentChapter),
+          )
+        },
+        archive: async () => {},
+      },
+    }
+    return { dev, port }
+  }
+
+  const baseWords = makeWords(1, 300)
+  const baseReviews = makeReviews(15)
+  const pc1 = createPc(makeSnapshot(accountId, baseWords, baseReviews, 3))
+  const pc2 = createPc(makeSnapshot(accountId, [], [], 0))
+
+  // 1. PC 1 initial push (rev 1), PC 2 initial blank restore (rev 1) -> seeds wordCache on both PCs
+  const r1 = await execMod.executeSqlSyncV1(pc1.port)
+  assert.equal(r1.status, 'pushed')
+  assert.equal(r1.revision, 1)
+  const r2Init = await execMod.executeSqlSyncV1(pc2.port)
+  assert.equal(r2Init.status, 'pull-reload-required')
+  assert.equal(pc2.dev.wordCache?.wordCount, 300)
+  assert.equal(pc2.dev.wordCache?.maxWordId, 300)
+
+  const pc2FullCapturesBefore = pc2.dev.fullCaptures
+  const pc2JournalStagesBefore = pc2.dev.journalStages
+
+  // 2. PC 1 studies 5 new words + updates 2 review states + advances chapter -> pushes rev 2 via fast-push
+  const pc1Words2 = [...baseWords, ...makeWords(301, 5, 'pc1')]
+  const pc1Reviews2 = baseReviews.map((r, i) => i < 2 ? { ...r, reviewCount: r.reviewCount + 1, lastReviewedAt: 1800050100 } : r)
+  pc1.dev.snap = makeSnapshot(accountId, pc1Words2, pc1Reviews2, 4)
+  const push2 = await execMod.executeSqlSyncV1(pc1.port)
+  assert.equal(push2.status, 'pushed')
+  assert.equal(push2.revision, 2)
+  assert.equal(pc1.dev.fullCaptures, 1, 'PC 1 fast-push must use 0 additional full captures')
+
+  // 3. PC 2 opens with startup=true -> MUST direct-apply via status='pulled' with 0 full captures & 0 journal stages!
+  const pull2 = await execMod.executeSqlSyncV1(pc2.port, { startup: true })
+  assert.equal(pull2.status, 'pulled')
+  assert.equal(pull2.revision, 2)
+  assert.equal(pc2.dev.fullCaptures, pc2FullCapturesBefore, 'PC 2 fast-pull must NOT run full capture()')
+  assert.equal(pc2.dev.journalStages, pc2JournalStagesBefore, 'PC 2 fast-pull must NOT stage a pull journal or reload')
+  assert.equal(pc2.dev.directApplies, 1)
+  assert.equal(await v4.workspaceFingerprintV4(pc2.dev.snap), await v4.workspaceFingerprintV4(pc1.dev.snap))
+  assert.equal(pc2.dev.wordCache?.wordCount, 305)
+  assert.equal(pc2.dev.wordCache?.maxWordId, 305)
+  assert.equal(pc2.dev.snap.workspaceData.navigation.currentChapter, 4)
+
+  // 4. PC 2 now types 2 new words -> fast-push to rev 3 STILL uses 0 full captures (proves updated wordCache & index!)
+  const pc2Words3 = [...pc1Words2, ...makeWords(306, 2, 'pc2')]
+  pc2.dev.snap = makeSnapshot(accountId, pc2Words3, pc1Reviews2, 5)
+  const push3 = await execMod.executeSqlSyncV1(pc2.port)
+  assert.equal(push3.status, 'pushed')
+  assert.equal(push3.revision, 3)
+  assert.equal(pc2.dev.fullCaptures, pc2FullCapturesBefore, 'PC 2 subsequent fast-push after fast-pull must use 0 full captures')
+
+  // 5. PC 1 catches up with PC 2 (rev 3) via direct-apply pull, then PC 2 makes a review/navigation-only edit (0 new words -> rev 4)
+  const pull3Pc1 = await execMod.executeSqlSyncV1(pc1.port, { startup: true })
+  assert.equal(pull3Pc1.status, 'pulled')
+  assert.equal(pull3Pc1.revision, 3)
+  assert.equal(pc1.dev.fullCaptures, 1)
+
+  const pc2Reviews4 = pc1Reviews2.map((r, i) => i === 3 ? { ...r, reviewCount: 9, lastReviewedAt: 1800090000 } : r)
+  pc2.dev.snap = makeSnapshot(accountId, pc2Words3, pc2Reviews4, 6)
+  const push4 = await execMod.executeSqlSyncV1(pc2.port)
+  assert.equal(push4.status, 'pushed')
+  assert.equal(push4.revision, 4)
+
+  const pull4Pc1 = await execMod.executeSqlSyncV1(pc1.port, { startup: true })
+  assert.equal(pull4Pc1.status, 'pulled')
+  assert.equal(pull4Pc1.revision, 4)
+  assert.equal(pc1.dev.fullCaptures, 1, 'Zero-new-word delta (review/navigation-only) must also direct-apply with 0 full captures')
+  assert.equal(pc1.dev.snap.workspaceData.navigation.currentChapter, 6)
+  assert.equal(await v4.workspaceFingerprintV4(pc1.dev.snap), await v4.workspaceFingerprintV4(pc2.dev.snap))
+
+  // 6. Fail-closed recovery: if applyIncrementalPull throws after partial mutation, executor stages verified full pull (NEVER conflict merge!)
+  const pc1Words5 = [...pc2Words3, ...makeWords(308, 2, 'pc1b')]
+  pc1.dev.snap = makeSnapshot(accountId, pc1Words5, pc2Reviews4, 7)
+  const push5 = await execMod.executeSqlSyncV1(pc1.port)
+  assert.equal(push5.status, 'pushed')
+  assert.equal(push5.revision, 5)
+
+  pc2.dev.failNextDirectApply = true
+  const pull5Recover = await execMod.executeSqlSyncV1(pc2.port, { startup: true })
+  assert.equal(pull5Recover.status, 'pull-reload-required')
+  assert.equal(pull5Recover.revision, 5)
+  assert.equal(pull5Recover.automaticMerge, undefined, 'Direct-apply error on unchanged local must recover via full pull, NOT conflict merge')
+  assert.equal(pc2.dev.mergeBuilds, 0)
+  assert.equal(await v4.workspaceFingerprintV4(pc2.dev.snap), await v4.workspaceFingerprintV4(pc1.dev.snap))
+
+  // 7. Deletion on PC 1 (replaceAll) -> PC 2 falls back cleanly to full journaled pull
+  const pc1Words6 = pc1Words5.slice(0, 300)
+  pc1.dev.snap = makeSnapshot(accountId, pc1Words6, pc2Reviews4, 7)
+  const push6 = await execMod.executeSqlSyncV1(pc1.port)
+  assert.equal(push6.status, 'pushed')
+  assert.equal(push6.revision, 6)
+
+  const pull6Delete = await execMod.executeSqlSyncV1(pc2.port, { startup: true })
+  assert.equal(pull6Delete.status, 'pull-reload-required')
+  assert.equal(pull6Delete.revision, 6)
+  assert.equal(pc2.dev.snap.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords').rows.length, 300)
+  assert.equal(await v4.workspaceFingerprintV4(pc2.dev.snap), await v4.workspaceFingerprintV4(pc1.dev.snap))
+
+  // 8. Dual-PC concurrent offline edits -> PC 2 MUST NOT overwrite its local edit; falls back to lossless automaticMerge
+  const pc1Words7 = [...pc1Words6, ...makeWords(301, 1, 'pc1c')]
+  pc1.dev.snap = makeSnapshot(accountId, pc1Words7, pc2Reviews4, 8)
+  const push7 = await execMod.executeSqlSyncV1(pc1.port)
+  assert.equal(push7.status, 'pushed')
+  assert.equal(push7.revision, 7)
+
+  const pc2LocalWord = {
+    id: 301,
+    attemptId: '99999999-9999-4999-8999-000000000301',
+    word: 'pc2-offline-word',
+    dict: 'cet4',
+    chapter: 9,
+    timeStamp: 1800099999,
+    timing: [120],
+    wrongCount: 0,
+    mistakes: {},
+  }
+  pc2.dev.snap = makeSnapshot(accountId, [...pc1Words6, pc2LocalWord], pc2Reviews4, 9)
+  const directAppliesBeforeConflict = pc2.dev.directApplies
+  const mergeRes = await execMod.executeSqlSyncV1(pc2.port, { startup: true })
+  assert.equal(mergeRes.status, 'pull-reload-required')
+  assert.equal(mergeRes.automaticMerge, true)
+  assert.equal(mergeRes.revision, 8)
+  assert.equal(pc2.dev.directApplies, directAppliesBeforeConflict, 'Divergent local edits must bypass direct-apply completely')
+  assert.equal(pc2.dev.mergeBuilds, 1)
+  const mergedWords = pc2.dev.snap.workspaceData.database.data.data.find(t => t.tableName === 'wordRecords').rows
+  assert.equal(mergedWords.length, 302, 'Lossless conflict merge must preserve both PC 1 and PC 2 offline words')
+  assert.ok(mergedWords.some(r => r.word === 'pc2-offline-word'))
+})

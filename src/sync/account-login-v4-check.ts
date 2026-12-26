@@ -14,7 +14,7 @@ import { v4FailureCode } from './v4-failure-diagnostics'
 import { workspaceRegistryPort } from './workspace-vault'
 
 export type AccountLoginV4Result =
-  | { status: 'noop' | 'pushed' | 'upload-deferred'; detail: string; canContinue: true }
+  | { status: 'noop' | 'pushed' | 'pulled' | 'upload-deferred'; detail: string; canContinue: true }
   | { status: 'pull-staged'; detail: string; canContinue: false }
   | { status: 'pending'; detail: string; canContinue: boolean }
 
@@ -49,6 +49,9 @@ export async function checkAccountV4AfterAuthentication(options: { startup?: boo
     }
     if (outcome.status === 'pushed') {
       return { status: 'pushed', canContinue: true, detail: '' }
+    }
+    if (outcome.status === 'pulled') {
+      return { status: 'pulled', canContinue: true, detail: '' }
     }
     if (outcome.status === 'pull-reload-required') {
       return { status: 'pull-staged', canContinue: false, detail: outcome.automaticMerge ? '学习记录已更新。' : '正在恢复学习记录。' }

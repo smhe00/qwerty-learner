@@ -14,7 +14,11 @@ import type { S2ExecutionResult } from './v2-manual-executor'
 import type { SyncV2ExecutionPort } from './v2-manual-executor'
 import { syncV2PullJournalPort } from './v2-pull-journal'
 import { assertWorkspaceMigrationWitness } from './workspace-storage-witness'
-import { captureIncrementalWordDeltaV4, captureWorkingWorkspaceV4 } from './workspace-v4-browser'
+import {
+  applyIncrementalSqlPullV4,
+  captureIncrementalWordDeltaV4,
+  captureWorkingWorkspaceV4,
+} from './workspace-v4-browser'
 import { saveWorkspaceToVault, workspaceRegistryPort } from './workspace-vault'
 import type { GuardedWorkspaceBoot } from './workspace-bootstrap'
 import { flushReviewRecordWrites } from '@/utils/db/review-record-writer'
@@ -78,6 +82,8 @@ export async function executePreMountManualSyncV2(
       readWordCache: () => loadSqlWordRecordsCache(accountId),
       saveWordCache: cache => saveSqlWordRecordsCache(cache),
       captureIncremental: wordCache => captureIncrementalWordDeltaV4(identity, wordCache),
+      applyIncrementalPull: (plan, previousWordCache, expectedFingerprint) =>
+        applyIncrementalSqlPullV4(identity, plan, previousWordCache, expectedFingerprint),
       readV2Baseline: () => loadSyncV2Baseline(accountId),
       compareAndSwapV2Baseline: (expected, next) => compareAndSwapSyncV2Baseline(accountId, expected, next),
       getMeta: () => getSqlSyncMeta(auth.token),
