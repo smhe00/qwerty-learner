@@ -1,7 +1,7 @@
 # QWERTY Plus 文档索引
 
-> 2026-10-29 整理；产品 `1.0.0`。[当前发布记录](./release/V1_2026-10-29.md)分别记录版本、验收与部署。
-> 正式站：[q.smhe.cn](https://q.smhe.cn/)；测试站：[t.smhe.cn](https://t.smhe.cn/)。Pages 禁用云能力。
+> 2026-12-26 整理；产品 `1.0.0`（已部署基线 `fa02ee1`）。
+> 正式站：[q.smhe.cn](https://q.smhe.cn/)；测试站：[t.smhe.cn](https://t.smhe.cn/)（两站共享 PostgreSQL `t_pg`，0 Blob 流量）。Pages 禁用云能力。
 
 ## 当前维护入口
 
@@ -10,7 +10,8 @@
 | [项目 README](../README.md) | 功能、默认值、边界及开发入口。 |
 | [使用指南](./BETA_USER_GUIDE_ZH.md) | 桌面/手机学习、记录、账号和备份操作。 |
 | [云同步用户指南](./CLOUD_SYNC_USER_GUIDE.md) | 自动合并、单一登录、手动替换与异常处理。 |
-| [当前云架构](./CLOUD_SYNC_ARCHITECTURE.md) | 完整 V4、M3/M4、身份与事务职责。 |
+| [当前云架构](./CLOUD_SYNC_ARCHITECTURE.md) | PostgreSQL 增量同步（`sql-sync-v1`）、秒开快路径、保活与事务职责。 |
+| [SQL 建表与升级脚本](./sql/edgeone-pg-v1.sql) | `t_pg` 7 表建表/RPC 脚本及 [v2 bytea 升级脚本](./sql/edgeone-pg-v1-upgrade-v2.sql)（重建库或迁 Supabase 必用）。 |
 | [分支策略](./BRANCH_STRATEGY.md) | main -> eTest -> master，版本与验收规则。 |
 | [当前发布说明](./release/V1_2026-10-29.md) | 正式版范围、验证与已知边界。 |
 | [已发布证据](../interactive/reports/MOBILE-MENU-RELEASE-20261025-report.md) | 精确 SHA、运行编号、失败及复验记录。 |

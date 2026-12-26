@@ -1,66 +1,53 @@
 # QWERTY Plus · 当前云同步架构
 
-> 核对日期：2026-10-25；代码基线 `35293b81`，其运行源码与已发布 `ea4ede53` 相同。本文是实现导读，不替代协议测试或实时部署核验。
+> 核对日期：2026-12-26；已部署代码基线 `fa02ee1`（`product/main`、`edgeone-test`、`master` 一致）。本文是现行实现导读，不替代协议测试或实时部署核验。
 > 原 V1/V3 架构正文已原样保存到 [历史副本](./history/CLOUD_SYNC_ARCHITECTURE_PRE_V4.md)，不可继续作为现行实现说明。
 
-## 1. 三种版本不要混淆
+## 1. 版本与协议命名
 
 | 名称 | 含义 |
 | --- | --- |
-| `0.2.0-beta.1` | 产品 package 版本；精确运行版本还需源代码 SHA。 |
-| `qwerty-backup-v4` | 完整备份格式。 |
-| S1 / S2 / M3 / M4、`/api/sync/v2`、持久化 key 的 `.v1` | 工程层、API 或存储协议名称；不是看到旧数字就可删除的废弃功能。 |
+| `1.0.0` | 产品 package 版本；精确运行版本以源代码 SHA（`/source-commit.txt`）为准。 |
+| `qwerty-backup-v4` | 标准完整备份格式（gzip，支持 >32 MiB 多段封装 `v4-gzip.ts`）。 |
+| `sql-sync-v1` | 当前主云同步协议，基于 EdgeOne Makers PostgreSQL（PostgREST HTTPS Data API）。 |
+| S1 / S2 / `/api/sync/v2` / `.v1` key | 工作区隔离层、历史兼容路由与持久化 key 名称；SQL 模式启用后不走 Blob 主链路。 |
 
-旧架构所述“当前 V3 + Base64、Pages 共享生产云后端、V2 尚未实现”不再适用。
+## 2. 部署、存储后端与身份
 
-## 2. 部署与身份
+- `product/main` 是开发集成线；GitHub Pages 禁用云能力。
+- `master`（`https://q.smhe.cn`，`branch=master`）与 `edgeone-test`（`https://t.smhe.cn`，`branch=etest`）均绑定共享的 **EdgeOne Makers PostgreSQL（`t_pg`，环境变量前缀 `MY_PG`）**，同一账号在两站共享学习记忆。
+- 服务端通过 [edgeone-pg-client.js](../cloud-functions/_shared/storage/edgeone-pg-client.js) 检测到授权分支与 `MY_PG_URL`/`MY_PG_SECRET_KEY` 后，通过 `withPostgresStore` 将全量 `getStore()` 透明路由至 `public.qwerty_kv`，对外广播 `storageBackend: "postgres"` 与能力 `sql-sync-v1`、`sql-keepalive-v1`，**主业务 0 EdgeOne Blob 流量**。
+- 保留**单账号单有效会话**。匿名与账号工作区隔离；已有账号登录不自动吸收匿名数据。认证、工作区归属和单标签页独占写者锁（Web Locks）是三种独立约束。
 
-`product/main` 是开发集成线；Pages 禁用云能力。`edgeone-test` 对应 `https://t.smhe.cn` 的独立测试云存储；`master` 对应 `https://q.smhe.cn`。默认 EdgeOne 域名是历史/兼容入口，不代替正式地址。
+## 3. PostgreSQL 数据模型（`sql-sync-v1` + v2 压缩升级）
 
-客户端学习事件的准入源见 [learning-sync-policy.ts](../src/sync/learning-sync-policy.ts)。S2 完整快照还受相应部署配置控制；不能仅凭页面路由存在推断云功能已经启用。
+建表与升级脚本见 [edgeone-pg-v1.sql](./sql/edgeone-pg-v1.sql) 与 [edgeone-pg-v1-upgrade-v2.sql](./sql/edgeone-pg-v1-upgrade-v2.sql)（重建库或迁移至 Supabase 等 PostgREST 兼容数据库时按顺序执行）：
 
-保留单账号单有效会话。匿名与账号工作区隔离；已有账号登录不自动吸收匿名数据。认证、工作区归属和单标签页写者权限是三种不同约束，不能互相替代。
+- **7 张核心表（均开启 RLS，仅服务端 `service_role` 可访问）**：
+  - `qwerty_kv`：替代旧 Blob 承载账号身份、认证/会话版本、限流与元数据；[edgeone-pg-kv.js](../cloud-functions/_shared/storage/edgeone-pg-kv.js) 对 `{ onlyIfNew: true }` 使用数据库原生 `INSERT` 主键防重（重复返回 `409`）。
+  - `qwerty_sync_accounts`：账号同步头（`revision`、`next_seq`、`logical_fingerprint`、`navigation`、`settings`、`learn_runtime`、`database_meta`、`word_record_count`）。
+  - `qwerty_sync_chunks`：`wordRecords`、`chapterRecords`、`reviewRecords`、`achievementEvents`、`achievementStates` 的 gzip 分片，v2 升级后以二进制 `payload_bin`（`bytea`）+ 400 行自适应分片存储。
+  - `qwerty_review_word_states`：按 `(owner_id, dict, word)` 独立存储 FSRS 复习调度状态，增量更新仅写变动词条。
+  - `qwerty_sync_stage_chunks` / `qwerty_sync_stage_reviews`：大批量首次导入（42,000+ 记录）的分批暂存表，由提交 RPC 原子转正并清理。
+  - `qwerty_sync_receipts`：基于 `request_id` 的提交幂等回执（每账号滚动保留最近 64 条）。
+- **核心 RPC**：
+  - `qwerty_sql_commit`：行级锁 `FOR UPDATE` + `base_revision` CAS + `request_id` 幂等重放，单事务完成暂存/内联分片转正、`replaceAll` 替换与版本推进。
+  - `qwerty_sql_pull`（v2）：单次 RPC 分页拉取账号头 + 增量分片（`bytea` 转 compact Base64）+ 复习状态；客户端每页 `chunkLimit = 50`、`reviewLimit = 400`。
+  - `qwerty_sql_delete_account`：账号注销时原子清除该账号全部 SQL 记录。
 
-## 3. 本地安全与完整备份
+## 4. 同步时机、秒开快路径与自动合并
 
-S1 在应用写者挂载前获取独占写权限并处理待恢复事务。完整 V4 备份覆盖六表、每日会话、设置和导航。恢复/切换必须先验证目标与身份，再经持久日志、恢复、读回校验和最终完成等受保护步骤。
+SQL 同步执行器位于 [sql-sync-executor.ts](../src/sync/sql-sync-executor.ts)，仅在预挂载 S1 独占写者锁下运行，不与已挂载 React 并发写 IndexedDB：
 
-主要实现入口为 `src/sync/workspace-*`、`workspace-v4*`、`manual-backup-v4.ts` 与 M4 事务模块。历史版本围栏、崩溃恢复日志、Typeson/Unicode 校验及类映射是安全边界，不属于可以按文件名批量清除的“旧代码”。
+- **启动秒开快路径（`startup: true`）**：打开或刷新页面时先并发读取本地轻量基线和 `/api/sync/sql/meta`。若云端 `revision` 与 `logicalFingerprint` 均与本地基线一致且云端分片数未超过合并阈值，直接返回 `upload-deferred` 挂载页面，跳过全库 2 万条 IndexedDB 导出与 SHA-256 计算。
+- **按阶段同步（无每词后台写入）**：SQL 模式下已停用每词后台推送与旧 M3 事件链。桌面 Learn 的**每阶段（Block）结束后自动同步默认开启**（[learn-block-sync.ts](../src/sync/learn-block-sync.ts)，可在设置中按账号关闭），每日完成仍自动同步；Typing 打字与手机端结算页实时写入本地 IndexedDB，待显式同步、Block 结算或下次云端变更时统一同步。
+- **自动分片合并**：`/api/sync/sql/meta` 通过 `GET + Prefer: count=exact`（带返回行数兜底）返回实时 `chunkCount`。当 `chunkCount > Math.max(120, Math.ceil(wordRecordCount / 400) + 60)` 时，在 NOOP 或增量提交时机自动以 `replaceAll: true` + `base_revision` CAS 原子重打包成 400 行 `bytea` 大块；若遇并发冲突或网络异常则安全降级不阻塞进入页面。
+- **无损冲突合并**：双端分叉时拉取云端完整数据，经 [automatic-v4-browser.ts](../src/sync/automatic-v4-browser.ts) 在隔离临时库执行六表无损合并（含 FSRS 重算、三路导航合并与同计划每日会话合并），校验通过后写回云端并通过拉取日志 + 原子回滚事务更新本地。
+- **只读云端 V4 下载**：[cloud-v4-backup-ui.ts](../src/sync/cloud-v4-backup-ui.ts) 在 SQL 模式下直接从 `t_pg` 拉取全部分片、校验 SHA-256 逻辑指纹后经 `compressCloudV4` 打包标准 `.gz` 文件下载，与本地 V4 导入格式完全一致。
 
-## 4. 完整 V4 与学习事件是两条互补路径
+## 5. 保活、维护与运维边界
 
-**完整历史协调：** 登录/启动持有 S1 写者权限时，经 [account-login-v4-check.ts](../src/sync/account-login-v4-check.ts) 调用受保护执行器。它负责完整快照的 no-op、上传、拉取和受支持分叉自动协调。离线、失败或不支持的证据保留为 pending；不能把认证成功解释为完整历史已经恢复。
-
-**学习事件持续传递：** [m3-publication-browser.ts](../src/sync/m3-publication-browser.ts) 恢复并发送当前账号的持久 outbox；[m3-background-browser.ts](../src/sync/m3-background-browser.ts) 处理适用后台检查和空闲恢复入口。M3 收据不授权直接覆盖完整 V4，也不能证明所有设备头或所有六表已收敛。
-
-M4 在受保护的新事务上下文中恢复合并候选。不能在仍有挂载写者时直接改写 Dexie；也不能把不完整 Blob 列举当作完整设备发现。
-
-部分函数仍带 `etest`/`pilot` 历史名称。M3 publisher 已显式复用 approved-origin policy，背景模块注释仍有旧称；应整理注释与命名，但不能仅按名字认定代码只在测试站运行或可以删除。
-
-## 5. 自动六表合并的实际边界
-
-[automatic-v4-browser.ts](../src/sync/automatic-v4-browser.ts) 要求双方是同一不可变账号、表清单与 schema 受支持、未知运行字段不冲突。它在隔离临时库解码双方，使用一致类映射，构造候选并再次独立导入校验 raw IndexedDB 值；不是直接改写工作库后再碰碰运气。
-
-合并包含引用重映射与六表核验。当前策略还明确：设置键冲突时使用远端值覆盖对应本地键；导航采用远端选择；每日计划按实现的确定性规则选择代表状态并重映射完成阶段引用。**“学习事实保全”不等于所有 UI 状态求和，也不等于任意未知 schema 都可合并。** 详细记录合并由 `automatic-v4-records.ts` 实现，后续修改必须有对应契约测试。
-
-完整压缩备份使用二进制上传/下载路径；直传与分片适配不应重新描述为旧 V3 Base64 主链路。传输 SHA、逻辑指纹、云 revision、完整数据读回分别提供不同证据，不能只验证记录条数就认定无损。
-
-## 6. 失败与重试
-
-HTTP 500/超时可能发生在写入前或写入后。未知结果不得直接推进成功基线，不得盲目重放破坏性操作。数据与候选/回退证据应保留，下一次依据可验证远端状态处理。
-
-本地 IndexedDB CAS、模拟服务端 CAS 和真实 Blob 并发能力不是同一回事。不得以 mock gate 通过推断存储平台提供未验证的原子写入；平台保证须另行核验，正式验收保留 eTest 实网证据。
-
-## 7. 自动同步与 UI
-
-[CloudSyncSetting.tsx](../src/sync/CloudSyncSetting.tsx) 明确区分只读状态、立即同步和高级恢复。每日全部完成仍可自动同步，每 Block 同步开关默认关闭且仅本机当前账号生效。正常受支持分叉自动协调；高级替换恢复是异常处理，不是普通分叉的默认交互。
-
-手动文件导入始终是明确替换，不是自动合并，也不是直接覆盖云端的授权。
-
-## 8. 运维与验收边界
-
-云备份不提供客户端 E2EE。日志、测试产物不得含密码、令牌或完整个人备份。日常排障先保留数据、导出备份、区分认证/传输/校验/提交阶段，不以清库恢复可用性。
-
-最近发布证明和首轮失败见 [发布报告](../interactive/reports/MOBILE-MENU-RELEASE-20261025-report.md)。注册偶发失败、revision 观察异常、测试身份清理、全仓静态检查和真机覆盖仍见 [收尾清单](./release/BETA_CLOSEOUT_2026-10-25.md)。历史运维/部署文档中的配置默认值和平台能力不能未经当前源码或实网核对直接执行。
-
-圈子是独立实验 API 范围；API 存在不代表用户前端、账号删除与数据生命周期已完整验收。见 [圈子 API 边界](./CIRCLE_PUBLIC_API_LAUNCH_20261017.md)。
+- **定时保活与孤儿暂存清理**：[edgeone.json](../edgeone.json) 配置了 `pg-daily-keepalive`（每日 `04:00 Asia/Shanghai` 请求 `GET /api/cron/keepalive`），执行轻量 `SELECT key FROM qwerty_kv LIMIT 1` 防止免费版连续 7 天无请求暂停，并顺带清理 `qwerty_sync_stage_*` 中超过 24 小时的孤儿暂存行；`GET /api/health?db=1` 保持纯只读数据库探活。
+- **设置页收敛**：[CloudSyncSetting.tsx](../src/sync/CloudSyncSetting.tsx) 提供「立即同步」「每阶段结束后同步」「查看云端状态」「下载云端备份」；旧版仅面向 Blob V2 的「恢复同步」按钮已移除。
+- **安全与隐私边界**：云备份不提供客户端 E2EE；所有密钥仅存于服务端环境变量，日志与测试产物不得包含密码、令牌或用户备份。手动 V4 导入始终是明确替换当前工作区，不是自动合并。
+- **实验范围**：圈子 API 仍为独立实验能力，见 [圈子 API 边界](./CIRCLE_PUBLIC_API_LAUNCH_20261017.md)。
