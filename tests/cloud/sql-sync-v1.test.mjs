@@ -88,6 +88,25 @@ function createMockPgClient() {
       if (table === 'qwerty_sync_chunks') client.stats.sqlPullCalls++
       return sortAndSlice(filterRows(tableValues(table), params), params)
     },
+    async count(table, params = {}) {
+      return filterRows(tableValues(table), params).length
+    },
+    async insert(table, rows) {
+      if (table === 'qwerty_kv') {
+        client.stats.kvOps++
+        for (const r of rows) {
+          if (kv.has(r.key)) {
+            const err = new Error('duplicate key value violates unique constraint')
+            err.status = 409
+            err.code = '23505'
+            throw err
+          }
+        }
+        for (const r of rows) kv.set(r.key, structuredClone(r))
+        return []
+      }
+      throw new Error('Unsupported mock insert table: ' + table)
+    },
     async upsert(table, rows) {
       if (table === 'qwerty_kv') {
         client.stats.kvOps++
@@ -108,6 +127,17 @@ function createMockPgClient() {
         client.stats.kvOps++
         const eqKey = String(filters.key || '')
         if (eqKey.startsWith('eq.')) kv.delete(eqKey.slice(3))
+        return []
+      }
+      if (table === 'qwerty_sync_stage_chunks' || table === 'qwerty_sync_stage_reviews') {
+        const target = table === 'qwerty_sync_stage_chunks' ? stageChunks : stageReviews
+        const ltExpr = String(filters.created_at || '')
+        if (ltExpr.startsWith('lt.')) {
+          const cutoff = Date.parse(ltExpr.slice(3))
+          for (const [k, row] of [...target.entries()]) {
+            if (Date.parse(row.created_at || '') < cutoff) target.delete(k)
+          }
+        }
         return []
       }
       throw new Error('Unsupported mock delete table: ' + table)
@@ -628,6 +658,32 @@ test('full gateway auth, initial chunked import, 1-word incremental sync, blank 
   assert.equal(c2.data.status, 'replayed')
   assert.equal(c2.data.revision, c1.data.revision)
 
+  // 8b. Opportunistic chunk compaction when fragmented chunks exceed threshold
+  assert.equal(execMod.shouldCompactSqlChunks({ hasData: true, chunkCount: 5, wordRecordCount: 252 }), false)
+  assert.equal(execMod.shouldCompactSqlChunks({ hasData: true, chunkCount: 202, wordRecordCount: 20000 }), true)
+  assert.equal(execMod.shouldCompactSqlChunks({ hasData: true, chunkCount: 54, wordRecordCount: 20000 }), false)
+  // Seed 125 synthetic extra chunks to trigger atomic replaceAll compaction on NOOP
+  for (let i = 0; i < 125; i++) {
+    pg.tables.chunks.set(`${accountId}|wordRecords|frag-${i}`, {
+      owner_id: accountId,
+      table_name: 'wordRecords',
+      chunk_id: `frag-${i}`,
+      seq: 1,
+      record_count: 0,
+      payload_gz: '',
+      payload_sha256: '0'.repeat(64),
+    })
+  }
+  const metaBeforeCompact = (await call('/sync/sql/meta', { token })).data
+  assert.ok(metaBeforeCompact.chunkCount > 120)
+  const compacted = await execMod.executeSqlSyncV1(
+    makePort(() => localSnap, s => { localSnap = s }, () => savedSqlState, s => { savedSqlState = s }, () => savedV2Baseline, b => { savedV2Baseline = b }),
+  )
+  assert.equal(compacted.status, 'noop')
+  assert.ok(compacted.revision > metaBeforeCompact.revision)
+  const metaAfterCompact = (await call('/sync/sql/meta', { token })).data
+  assert.ok(metaAfterCompact.chunkCount <= 5, `Expected compacted chunks <= 5, got ${metaAfterCompact.chunkCount}`)
+
   // 9. Account deletion removes ALL SQL rows cleanly
   const del = await call('/auth/account', {
     method: 'DELETE',
@@ -640,7 +696,47 @@ test('full gateway auth, initial chunked import, 1-word incremental sync, blank 
   assert.equal(pg.tables.reviews.size, 0)
 })
 
-test('PostgreSQL keepalive endpoint & EdgeOne daily cron prevent 7-day free-tier pause', async () => {
+test('edgeone-pg-kv enforces atomic onlyIfNew via PostgreSQL INSERT and pg-client supports count + insert', async () => {
+  const { createPostgresKvStore } = await import('../../cloud-functions/_shared/storage/edgeone-pg-kv.js')
+  const seen = []
+  const fakeFetch = async (url, init) => {
+    seen.push({ url, method: init.method, headers: init.headers, body: init.body })
+    if (init.method === 'HEAD') {
+      return new Response(null, { status: 200, headers: { 'content-range': '0-0/202' } })
+    }
+    if (init.method === 'POST' && init.headers.Prefer === 'return=minimal') {
+      if (seen.filter(s => s.method === 'POST').length > 1) {
+        return new Response(JSON.stringify({ code: '23505', message: 'duplicate key' }), { status: 409 })
+      }
+      return new Response('', { status: 201 })
+    }
+    return new Response('[]', { status: 200 })
+  }
+  const realClient = createEdgeOnePgClient({ url: 'https://pg.example', secretKey: 'secret-k', fetchImpl: fakeFetch })
+  const cnt = await realClient.count('qwerty_sync_chunks', { select: 'chunk_id', owner_id: 'eq.u1', limit: '1' })
+  assert.equal(cnt, 202)
+  assert.equal(seen[0].method, 'HEAD')
+  assert.equal(seen[0].headers.Prefer, 'count=exact')
+
+  await realClient.insert('qwerty_kv', [{ key: 'k1', kind: 'json', json_val: { a: 1 } }])
+  assert.equal(seen[1].headers.Prefer, 'return=minimal')
+  await assert.rejects(
+    () => realClient.insert('qwerty_kv', [{ key: 'k1', kind: 'json', json_val: { a: 2 } }]),
+    err => err.status === 409 && err.code === '23505',
+  )
+
+  const pg = createMockPgClient()
+  const kv = createPostgresKvStore(pg)
+  await kv.setJSON('unique-k', { v: 1 }, { onlyIfNew: true })
+  await assert.rejects(() => kv.setJSON('unique-k', { v: 2 }, { onlyIfNew: true }), err => err.status === 409)
+  assert.deepEqual(await kv.get('unique-k', { type: 'json' }), { v: 1 })
+  await kv.setJSON('unique-k', { v: 3 })
+  assert.deepEqual(await kv.get('unique-k', { type: 'json' }), { v: 3 })
+  await kv.set('unique-bin', new Uint8Array([1, 2, 3]), { onlyIfNew: true })
+  await assert.rejects(() => kv.set('unique-bin', new Uint8Array([4, 5]), { onlyIfNew: true }), err => err.status === 409)
+})
+
+test('PostgreSQL keepalive endpoint & EdgeOne daily cron prevent 7-day free-tier pause and prune stale stages', async () => {
   const { readFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const edgeoneConfig = JSON.parse(readFileSync(join(process.cwd(), 'edgeone.json'), 'utf8'))
@@ -654,10 +750,15 @@ test('PostgreSQL keepalive endpoint & EdgeOne daily cron prevent 7-day free-tier
   })
 
   const queries = []
+  const deletions = []
   const healthyPg = {
     async select(table, params) {
       queries.push({ table, params })
       return [{ key: 'secret-internal-key-must-never-leak' }]
+    },
+    async del(table, filters) {
+      deletions.push({ table, filters })
+      return []
     },
     async rpc() { return [] },
   }
@@ -672,10 +773,14 @@ test('PostgreSQL keepalive endpoint & EdgeOne daily cron prevent 7-day free-tier
   assert.equal(bodyGet.ok, true)
   assert.equal(bodyGet.database, 'postgres')
   assert.equal(bodyGet.keepalive, true)
+  assert.equal(bodyGet.stageCleanup, 'ok')
   assert.equal(JSON.stringify(bodyGet).includes('secret-internal-key'), false)
   assert.equal(queries.length, 1)
   assert.equal(queries[0].table, 'qwerty_kv')
   assert.deepEqual(queries[0].params, { select: 'key', limit: 1 })
+  assert.equal(deletions.length, 2)
+  assert.deepEqual(deletions.map(d => d.table).sort(), ['qwerty_sync_stage_chunks', 'qwerty_sync_stage_reviews'])
+  assert.ok(deletions.every(d => String(d.filters.created_at).startsWith('lt.')))
 
   const resHealthDb = await onRequest({
     request: new Request('https://q.smhe.cn/api/health?db=1', { method: 'GET' }),
@@ -690,6 +795,7 @@ test('PostgreSQL keepalive endpoint & EdgeOne daily cron prevent 7-day free-tier
   assert.equal(bodyHealthDb.databaseProbe?.ok, true)
   assert.equal(bodyHealthDb.databaseProbe?.keepalive, true)
   assert.equal(queries.length, 2)
+  assert.equal(deletions.length, 2, '/api/health?db=1 must remain strictly read-only')
 
   const failingPg = {
     async select() {

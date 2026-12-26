@@ -144,9 +144,22 @@ export function createSqlSyncService(pgClient) {
           seq: 0,
           logicalFingerprint: null,
           wordRecordCount: 0,
+          chunkCount: 0,
           navigation: null,
           updatedAt: null,
           storageBackend: 'postgres',
+        }
+      }
+      let chunkCount = null
+      if (typeof pgClient.count === 'function') {
+        try {
+          chunkCount = await pgClient.count('qwerty_sync_chunks', {
+            select: 'chunk_id',
+            owner_id: `eq.${ownerId}`,
+            limit: '1',
+          })
+        } catch {
+          chunkCount = null
         }
       }
       return {
@@ -155,6 +168,7 @@ export function createSqlSyncService(pgClient) {
         seq: Number(row.next_seq),
         logicalFingerprint: row.logical_fingerprint || null,
         wordRecordCount: Number(row.word_record_count || 0),
+        chunkCount,
         navigation: row.navigation || null,
         updatedAt: row.updated_at || null,
         storageBackend: 'postgres',

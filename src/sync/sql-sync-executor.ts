@@ -78,6 +78,15 @@ export type SqlSyncExecutionPort = {
   }
 }
 
+export function shouldCompactSqlChunks(remote: Pick<SqlSyncMeta, 'hasData' | 'chunkCount' | 'wordRecordCount'>): boolean {
+  if (!remote.hasData || typeof remote.chunkCount !== 'number' || !Number.isSafeInteger(remote.chunkCount)) {
+    return false
+  }
+  const expectedWordChunks = Math.ceil(Math.max(0, remote.wordRecordCount) / 400)
+  const threshold = Math.max(120, expectedWordChunks + 60)
+  return remote.chunkCount > threshold
+}
+
 function estimatePayloadBytes(chunks: SqlSyncChunkPayload[], reviews: SqlSyncReviewStatePayload[]): number {
   let total = 0
   for (const c of chunks) total += c.payloadGz.length + 180
@@ -258,8 +267,25 @@ export async function executeSqlSyncV1(port: SqlSyncExecutionPort): Promise<S2Ex
   // If V2 baseline was cleared (e.g. by portable local V4 backup import), treat sqlState as invalidated too
   const activeState = v2Baseline === null && sqlState !== null ? null : sqlState
 
-  // 1. Exact content match -> NOOP (0 data transfer!)
+  // 1. Exact content match -> NOOP (0 data transfer!), or opportunistic compaction
+  //    when fragmented small chunks exceed threshold (repacks atomically via replaceAll CAS).
   if (remote.hasData && remote.logicalFingerprint === localFingerprint) {
+    if (shouldCompactSqlChunks(remote)) {
+      try {
+        const { commit, nextIndex } = await uploadDeltaAndCommit(port, local, localFingerprint, remote.revision, null)
+        await persistBothBaselines(port, v2Baseline, {
+          revision: commit.revision,
+          seq: commit.seq,
+          logicalFingerprint: localFingerprint,
+          navigation: local.workspaceData.navigation,
+          index: nextIndex,
+        })
+        return { status: 'noop', revision: commit.revision }
+      } catch {
+        // Compaction is opportunistic: local and cloud already match logically,
+        // so fall through to noop on transient network failure or concurrent 409.
+      }
+    }
     if (!activeState || activeState.revision !== remote.revision || activeState.logicalFingerprint !== localFingerprint) {
       const idx = await buildSqlSyncIndex(local)
       await persistBothBaselines(port, v2Baseline, {
@@ -330,7 +356,8 @@ export async function executeSqlSyncV1(port: SqlSyncExecutionPort): Promise<S2Ex
     return { status: 'pull-reload-required', revision: pull.revision }
   }
 
-  // 4. Local changed & remote still at our last synced revision -> incremental PUSH (single ~2 KB request!)
+  // 4. Local changed & remote still at our last synced revision -> incremental PUSH
+  //    (single ~2 KB request, or atomic full repack when chunkCount exceeded compaction threshold)
   const remoteUnchanged = activeState !== null && remote.revision === activeState.revision
   if (remoteUnchanged && activeState) {
     try {
@@ -339,7 +366,7 @@ export async function executeSqlSyncV1(port: SqlSyncExecutionPort): Promise<S2Ex
         local,
         localFingerprint,
         remote.revision,
-        activeState.index,
+        shouldCompactSqlChunks(remote) ? null : activeState.index,
       )
       await persistBothBaselines(port, v2Baseline, {
         revision: commit.revision,

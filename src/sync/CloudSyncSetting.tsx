@@ -46,11 +46,10 @@ export default function CloudSyncSetting({
 
   useEffect(() => {
     let cancelled = false
-    void workspaceRegistryPort
-      .read()
-      .then((registry) => {
+    void Promise.all([workspaceRegistryPort.read(), supportsSqlSyncV1().catch(() => false)])
+      .then(([registry, useSql]) => {
         if (cancelled) return
-        setSyncEachBlock(registry.active.kind === 'account' ? blockAutoSyncEnabled(registry.active.accountId) : false)
+        setSyncEachBlock(registry.active.kind === 'account' ? blockAutoSyncEnabled(registry.active.accountId, useSql) : false)
         setWorkspace(
           registry.pending
             ? { mode: 'error', message: '正在恢复上次账户切换，请刷新页面完成恢复。' }

@@ -19,6 +19,7 @@ export type SqlSyncMeta = {
   seq: number
   logicalFingerprint: string | null
   wordRecordCount: number
+  chunkCount?: number | null
   navigation: { currentDict: string; currentChapter: number } | null
   updatedAt: string | null
   storageBackend: 'postgres'
@@ -166,7 +167,7 @@ export async function pullAllSqlSyncDelta(
       sinceSeq: String(sinceSeq),
       chunkOffset: String(chunkOffset),
       reviewOffset: String(reviewOffset),
-      chunkLimit: '30',
+      chunkLimit: '50',
       reviewLimit: '400',
     })
     const res = await sqlRequest<SqlSyncPullPage>(`/api/sync/sql/pull?${qs.toString()}`, { token })

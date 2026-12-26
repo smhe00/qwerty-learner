@@ -26,10 +26,13 @@ export type LearnBlockSyncHandoff = {
 const PREF_PREFIX = 'qwerty.learn.block-sync.enabled.v1.'
 const MAX_AGE_MS = 20 * 60 * 1000
 
-export function blockAutoSyncEnabled(accountId: string): boolean {
+export function blockAutoSyncEnabled(accountId: string, defaultEnabled = false): boolean {
   if (!accountId) return false
   try {
-    return localStorage.getItem(PREF_PREFIX + accountId) === '1'
+    const stored = localStorage.getItem(PREF_PREFIX + accountId)
+    if (stored === '1') return true
+    if (stored === '0') return false
+    return defaultEnabled
   } catch {
     return false
   }
@@ -37,8 +40,7 @@ export function blockAutoSyncEnabled(accountId: string): boolean {
 
 export function setBlockAutoSyncEnabled(accountId: string, enabled: boolean): void {
   if (!accountId) throw new Error('Cannot change Block auto-sync without a bound account')
-  if (enabled) localStorage.setItem(PREF_PREFIX + accountId, '1')
-  else localStorage.removeItem(PREF_PREFIX + accountId)
+  localStorage.setItem(PREF_PREFIX + accountId, enabled ? '1' : '0')
 }
 
 export function isVisibleLearnBlockBoundary(input: { dailyComplete: boolean; roundEnded?: boolean; milestone?: number }): boolean {
@@ -68,9 +70,14 @@ export function stageLearnBlockSync(
     roundEnded?: boolean
     milestone?: number
     summary?: LearnResultSummary
+    defaultBlockAutoSync?: boolean
   },
 ): void {
-  if ((!input.dailyComplete && input.roundEnded !== true && !blockAutoSyncEnabled(accountId)) || !isVisibleLearnBlockBoundary(input)) {
+  const allowed =
+    input.dailyComplete ||
+    input.roundEnded === true ||
+    blockAutoSyncEnabled(accountId, input.defaultBlockAutoSync === true)
+  if (!allowed || !isVisibleLearnBlockBoundary(input)) {
     throw new Error('Block auto-sync is not allowed for this milestone')
   }
   const pending: LearnBlockSyncHandoff = {

@@ -32,10 +32,10 @@ export async function commitBrowserWordRecord(
         name: 'event-publication',
         run: async () => {
           if (!learningEventSyncEnabled()) return
-          const { supportsSqlSyncV1 } = await import('@/sync/sql-sync-api')
+          const { supportsSqlSyncV1 } = await import('@/sync/sql-sync-capability')
           if (await supportsSqlSyncV1()) {
-            const { scheduleBackgroundSqlSync } = await import('@/sync/sql-background-sync')
-            scheduleBackgroundSqlSync()
+            // In SQL sync mode, words persist durably to local IndexedDB immediately;
+            // cloud sync runs cleanly at Learn Block boundaries, startup, or manual sync.
             return
           }
           // Publication recovery still scans durable raw events after a crash.

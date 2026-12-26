@@ -47,7 +47,7 @@ export function createEdgeOnePgClient({
   if (!key) throw new Error('PostgreSQL secret key is required')
   if (typeof fetchImpl !== 'function') throw new Error('fetch implementation is required')
 
-  async function request(method, path, { query, body, prefer, retryable = false } = {}) {
+  async function request(method, path, { query, body, prefer, retryable = false, returnHeaders = false } = {}) {
     const qs = query && [...query.entries()].length ? `?${query.toString()}` : ''
     const target = `${baseUrl}${path}${qs}`
     const headers = {
@@ -92,8 +92,9 @@ export function createEdgeOnePgClient({
           (response.status === 401 ? 'API_KEY_INVALID' :
             response.status === 403 ? 'DATABASE_PERMISSION_DENIED' :
               response.status === 404 ? 'RESOURCE_NOT_EXPOSED' :
-                response.status === 429 ? 'RATE_LIMIT_EXCEEDED' :
-                  response.status >= 500 ? 'DATABASE_UNAVAILABLE' : 'DATABASE_ERROR')
+                response.status === 409 ? 'UNIQUE_VIOLATION' :
+                  response.status === 429 ? 'RATE_LIMIT_EXCEEDED' :
+                    response.status >= 500 ? 'DATABASE_UNAVAILABLE' : 'DATABASE_ERROR')
         const message =
           (parsed && typeof parsed === 'object' && (parsed.message || parsed.error)) ||
           `PostgreSQL HTTP ${response.status}`
@@ -102,7 +103,7 @@ export function createEdgeOnePgClient({
         throw lastError
       }
 
-      return parsed
+      return returnHeaders ? { data: parsed, headers: response.headers } : parsed
     }
 
     throw lastError || new EdgeOnePgError('PostgreSQL Data API unavailable', { status: 503, code: 'DATABASE_UNAVAILABLE' })
@@ -115,6 +116,30 @@ export function createEdgeOnePgClient({
         if (v !== undefined && v !== null) query.append(k, String(v))
       }
       return request('GET', `/rest/v1/${encodeURIComponent(table)}`, { query, retryable })
+    },
+
+    async count(table, params = {}, { retryable = true } = {}) {
+      const query = new URLSearchParams()
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null) query.append(k, String(v))
+      }
+      const { headers } = await request('HEAD', `/rest/v1/${encodeURIComponent(table)}`, {
+        query,
+        prefer: 'count=exact',
+        retryable,
+        returnHeaders: true,
+      })
+      const contentRange = headers?.get?.('content-range') || ''
+      const match = /\/(\d+)$/.exec(contentRange)
+      return match ? Number(match[1]) : null
+    },
+
+    insert(table, rows, { returning = 'minimal', retryable = false } = {}) {
+      return request('POST', `/rest/v1/${encodeURIComponent(table)}`, {
+        body: rows,
+        prefer: `return=${returning}`,
+        retryable,
+      })
     },
 
     upsert(table, rows, { onConflict, returning = 'minimal', retryable = true } = {}) {

@@ -56,21 +56,22 @@ export function createPostgresKvStore(pgClient, tableName = 'qwerty_kv') {
       return JSON.stringify(row.json_val ?? null)
     },
 
-    async setJSON(key, value) {
-      await pgClient.upsert(
-        tableName,
-        [{
-          key: String(key),
-          kind: 'json',
-          json_val: value ?? null,
-          bin_val: null,
-          updated_at: new Date().toISOString(),
-        }],
-        { onConflict: 'key', returning: 'minimal' },
-      )
+    async setJSON(key, value, options = {}) {
+      const row = {
+        key: String(key),
+        kind: 'json',
+        json_val: value ?? null,
+        bin_val: null,
+        updated_at: new Date().toISOString(),
+      }
+      if (options?.onlyIfNew && typeof pgClient.insert === 'function') {
+        await pgClient.insert(tableName, [row], { returning: 'minimal' })
+        return
+      }
+      await pgClient.upsert(tableName, [row], { onConflict: 'key', returning: 'minimal' })
     },
 
-    async set(key, value) {
+    async set(key, value, options = {}) {
       let bytes
       if (value instanceof Uint8Array || Buffer.isBuffer(value)) {
         bytes = Buffer.from(value)
@@ -79,17 +80,18 @@ export function createPostgresKvStore(pgClient, tableName = 'qwerty_kv') {
       } else {
         bytes = Buffer.from(String(value ?? ''), 'utf8')
       }
-      await pgClient.upsert(
-        tableName,
-        [{
-          key: String(key),
-          kind: 'bin',
-          json_val: null,
-          bin_val: bytes.toString('base64'),
-          updated_at: new Date().toISOString(),
-        }],
-        { onConflict: 'key', returning: 'minimal' },
-      )
+      const row = {
+        key: String(key),
+        kind: 'bin',
+        json_val: null,
+        bin_val: bytes.toString('base64'),
+        updated_at: new Date().toISOString(),
+      }
+      if (options?.onlyIfNew && typeof pgClient.insert === 'function') {
+        await pgClient.insert(tableName, [row], { returning: 'minimal' })
+        return
+      }
+      await pgClient.upsert(tableName, [row], { onConflict: 'key', returning: 'minimal' })
     },
 
     async delete(key) {

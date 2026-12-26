@@ -122,3 +122,16 @@ test('Optional completion summary is bounded, account-bound, expires, and never 
   assert.equal(sync.readLearnBlockSyncPending('summary-owner'), null)
   sync.clearLearnBlockSyncHandoff()
 })
+
+test('SQL-mode defaultEnabled enables per-Block sync by default while honoring explicit opt-out', () => {
+  assert.equal(sync.blockAutoSyncEnabled('sql-account-1', true), true)
+  sync.stageLearnBlockSync('sql-account-1', { dailyComplete: false, milestone: 10, defaultBlockAutoSync: true })
+  assert.equal(sync.readLearnBlockSyncPending('sql-account-1')?.milestone, 10)
+  sync.clearLearnBlockSyncHandoff()
+
+  sync.setBlockAutoSyncEnabled('sql-account-1', false)
+  assert.equal(sync.blockAutoSyncEnabled('sql-account-1', true), false)
+  assert.throws(() =>
+    sync.stageLearnBlockSync('sql-account-1', { dailyComplete: false, milestone: 10, defaultBlockAutoSync: true }),
+  )
+})

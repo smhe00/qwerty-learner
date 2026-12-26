@@ -415,14 +415,28 @@ export async function onRequest(context) {
   const pgKeepaliveCacheKey = !context.pgClient && env.MY_PG_URL ? String(env.MY_PG_URL).trim() : null
   const path = new URL(request.url).pathname.replace(/^\/api(?=\/|$)/, '')
   return withPostgresStore(pgStore, async () => {
-    // Lightweight read-only PostgreSQL keepalive for EdgeOne Cron (prevents free-tier 7-day pause).
+    // Lightweight PostgreSQL keepalive for EdgeOne Cron (prevents free-tier 7-day pause)
+    // plus opportunistic pruning of abandoned >24h staging rows.
     if (path === '/cron/keepalive' && ['GET', 'POST'].includes(request.method)) {
       const cors = corsHeaders(request, env.CORS_ORIGIN || 'same-origin')
       if (!pgClient) {
         return json({ ok: true, database: 'none', keepalive: false, checkedAt: new Date().toISOString() }, 200, cors)
       }
       const probe = await probePostgresKeepalive(pgClient, pgKeepaliveCacheKey)
-      return json(probe, probe.ok ? 200 : 503, cors)
+      let stageCleanup = 'skipped'
+      if (probe.ok && !probe.cached && typeof pgClient.del === 'function') {
+        const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+        try {
+          await Promise.all([
+            pgClient.del('qwerty_sync_stage_chunks', { created_at: `lt.${cutoffIso}` }),
+            pgClient.del('qwerty_sync_stage_reviews', { created_at: `lt.${cutoffIso}` }),
+          ])
+          stageCleanup = 'ok'
+        } catch {
+          stageCleanup = 'error'
+        }
+      }
+      return json({ ...probe, stageCleanup }, probe.ok ? 200 : 503, cors)
     }
     // Public aggregate-only analytics never enters authentication, learning,
     // handoff or idle-maintenance scopes. Its response is always best-effort 204.

@@ -11,6 +11,7 @@ import { getReviewWordStates } from '@/review/repository'
 import { currentDictInfoAtom, reviewModeInfoAtom } from '@/store'
 import { loadAuth } from '@/sync/auth'
 import { blockAutoSyncEnabled, isVisibleLearnBlockBoundary, stageLearnBlockSync } from '@/sync/learn-block-sync'
+import { supportsSqlSyncV1 } from '@/sync/sql-sync-capability'
 import { db } from '@/utils/db/core'
 import { wordListFetcher } from '@/utils/wordListFetcher'
 import { useLiveQuery } from 'dexie-react-hooks'
@@ -104,7 +105,7 @@ export default function LearnResultScreen({ initialSettlement }: { initialSettle
     if (!settlementPromise) return
 
     void settlementPromise
-      .then((baseSettlement) => {
+      .then(async (baseSettlement) => {
         if (active) {
           setSettlement(baseSettlement)
           setSettlementError('')
@@ -118,12 +119,15 @@ export default function LearnResultScreen({ initialSettlement }: { initialSettle
         const accountId = auth?.user.userId
         const s2Enabled =
           REACT_APP_DEPLOY_ENV !== 'pages' && (import.meta.env.DEV || import.meta.env.VITE_S2_ENABLE_UNIFIED_SYNC === 'true')
+        const sqlSyncActive = s2Enabled ? await supportsSqlSyncV1().catch(() => false) : false
         const shouldHandoff = Boolean(
           s2Enabled &&
             accountId &&
             auth &&
             auth.expiresAt * 1000 > Date.now() &&
-            (baseSettlement.progress.complete || baseSettlement.session.executionExhausted || blockAutoSyncEnabled(accountId)) &&
+            (baseSettlement.progress.complete ||
+              baseSettlement.session.executionExhausted ||
+              blockAutoSyncEnabled(accountId, sqlSyncActive)) &&
             isVisibleLearnBlockBoundary({
               dailyComplete: baseSettlement.progress.complete,
               roundEnded: baseSettlement.session.executionExhausted === true,
@@ -137,6 +141,7 @@ export default function LearnResultScreen({ initialSettlement }: { initialSettle
               roundEnded: baseSettlement.session.executionExhausted === true,
               milestone: baseSettlement.milestoneReached,
               summary: learnResultSummary(baseSettlement, currentDictInfo.name, !!getLearnExtraRoundNames(baseSettlement.session)),
+              defaultBlockAutoSync: sqlSyncActive,
             })
             blockSyncHandoffRef.current = true
             setBlockSyncHandoff(true)

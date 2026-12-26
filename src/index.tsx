@@ -364,9 +364,10 @@ async function start(): Promise<void> {
       if (isLearnBlock) {
         const { readLearnBlockSyncPending, blockAutoSyncEnabled } = await import('./sync/learn-block-sync')
         const { renderLearnBlockSyncScreen } = await import('./sync/learn-block-sync-ui')
+        const sqlSyncActive = await import('./sync/sql-sync-capability').then((m) => m.supportsSqlSyncV1()).catch(() => false)
         const accountId = boot.registry.active.kind === 'account' ? boot.registry.active.accountId : ''
         const context = readLearnBlockSyncPending(accountId)
-        if (!context || (!context.dailyComplete && context.roundEnded !== true && !blockAutoSyncEnabled(accountId))) {
+        if (!context || (!context.dailyComplete && context.roundEnded !== true && !blockAutoSyncEnabled(accountId, sqlSyncActive))) {
           throw new Error('Block 自动同步上下文失效或当前账号未授权自动同步')
         }
         blockScreen = renderLearnBlockSyncScreen(root, context)
@@ -542,13 +543,6 @@ async function start(): Promise<void> {
       // Background scans recover crashes after the WordRecord commit without
       // modifying any snapshot. The browser adapter rechecks ownership.
       const sqlSyncActive = await import('./sync/sql-sync-capability').then((m) => m.supportsSqlSyncV1()).catch(() => false)
-      if (sqlSyncActive && boot.registry.active.kind === 'account' && learningEventSyncEnabled()) {
-        void import('./sync/sql-background-sync')
-          .then(({ installBackgroundSqlSyncListeners }) => installBackgroundSqlSyncListeners())
-          .catch(() => {
-            /* Optional background SQL sync cannot block mounted learning. */
-          })
-      }
       if (!sqlSyncActive && boot.registry.active.kind === 'account' && learningEventSyncEnabled()) {
         try {
           const { startEtestM3BackgroundMonitor } = await import('./sync/m3-background-browser')
